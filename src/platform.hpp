@@ -1,0 +1,55 @@
+#pragma once
+
+#include <windows.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+namespace ai {
+
+namespace fs = std::filesystem;
+
+enum class Tool : unsigned { Codex, Claude, DeepSeek, CodeBuddy, Switch };
+
+struct ToolInfo {
+    std::wstring_view name;
+    std::string_view id;
+    std::wstring_view folder;
+    std::array<std::wstring_view, 3> executables;
+    bool configurablePath;
+    std::uint64_t requiredSpace;
+};
+
+struct Installation {
+    fs::path path;
+    fs::path executable;
+    std::wstring appId;
+    std::wstring version;
+
+    explicit operator bool() const { return !executable.empty() || !appId.empty(); }
+};
+
+const ToolInfo& toolInfo(Tool tool);
+fs::path localAppData();
+fs::path userHome();
+fs::path appDataDirectory();
+fs::path modulePath();
+fs::path defaultInstallPath(Tool tool);
+bool usableInstallPath(const fs::path& path, std::uint64_t requiredSpace);
+Installation detectInstallation(Tool tool, const fs::path& preferred);
+Installation detectExecutable(Tool tool, const fs::path& file);
+bool supportsImport(const Installation& installation, Tool tool);
+fs::path chooseExecutable(HWND owner, Tool tool);
+fs::path chooseDirectory(HWND owner, const fs::path& current);
+bool openShell(const std::wstring& target);
+bool launchApplication(const Installation& installation);
+std::wstring readPreference(std::wstring_view key);
+bool writePreference(std::wstring_view key, const std::wstring& value);
+std::wstring environment(std::wstring_view name);
+std::string utf8(std::wstring_view value);
+std::wstring wide(std::string_view value);
+
+} // namespace ai

@@ -1,0 +1,432 @@
+#include "platform.hpp"
+
+#include <appmodel.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cwchar>
+#include <vector>
+
+namespace ai {
+namespace {
+
+constexpr auto MiB = 1024ULL * 1024;
+constexpr wchar_t preferences[] = L"Software\\AI Access Assistant";
+constexpr std::array<ToolInfo, 5> tools{{
+    {L"Codex", "codex", L"Codex", {L"Codex.exe", L"ChatGPT.exe", {}}, false, 0},
+    {L"Claude Desktop", "claude-desktop", L"Claude Desktop", {L"Claude.exe", {}, {}}, false, 0},
+    {L"DeepSeek Harness", "dsh", L"DeepSeek Harness", {L"DeepSeek Harness.exe", {}, {}}, true, 2500 * MiB},
+    {L"CodeBuddy IDE", "codebuddy-ide", L"CodeBuddy IDE", {L"CodeBuddy.exe", L"CodeBuddy CN.exe", L"WorkBuddy Code.exe"}, true, 1800 * MiB},
+    {L"CC Switch", "cc-switch", L"CC Switch", {L"cc-switch.exe", {}, {}}, true, 300 * MiB},
+}};
+
+fs::path knownFolder(REFKNOWNFOLDERID id) {
+    PWSTR result = nullptr;
+    if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &result))) return {};
+    const fs::path path(result);
+    CoTaskMemFree(result);
+    return path;
+}
+
+std::wstring registryString(HKEY key, const wchar_t* subkey, const wchar_t* value,
+                            DWORD view = 0) {
+    DWORD size = 0;
+    const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | view;
+    if (RegGetValueW(key, subkey, value, flags, nullptr, nullptr, &size) != ERROR_SUCCESS ||
+        size < sizeof(wchar_t) || size > 128 * 1024) return {};
+    std::wstring result(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(key, subkey, value, flags, nullptr, result.data(), &size) != ERROR_SUCCESS) return {};
+    result.resize(wcsnlen(result.c_str(), result.size()));
+    return result;
+}
+
+bool equal(std::wstring_view a, std::wstring_view b) {
+    return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
+                                static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool fileExists(const fs::path& path) {
+    if (path.empty()) return false;
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring fileVersion(const fs::path& path) {
+    DWORD unused = 0;
+    auto size = GetFileVersionInfoSizeW(path.c_str(), &unused);
+    if (!size) return {};
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return {};
+    void* value = nullptr;
+    UINT length = 0;
+    if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", &value, &length) && length >= 4) {
+        const auto* codes = static_cast<const WORD*>(value);
+        wchar_t query[64]{};
+        std::swprintf(query, std::size(query), L"\\StringFileInfo\\%04x%04x\\ProductVersion",
+                      static_cast<unsigned>(codes[0]), static_cast<unsigned>(codes[1]));
+        if (VerQueryValueW(data.data(), query, &value, &length) && length > 1) {
+            return static_cast<const wchar_t*>(value);
+        }
+    }
+    if (!VerQueryValueW(data.data(), L"\\", &value, &length) || length < sizeof(VS_FIXEDFILEINFO)) return {};
+    const auto& version = *static_cast<const VS_FIXEDFILEINFO*>(value);
+    return std::to_wstring(HIWORD(version.dwProductVersionMS)) + L"." +
+           std::to_wstring(LOWORD(version.dwProductVersionMS)) + L"." +
+           std::to_wstring(HIWORD(version.dwProductVersionLS)) + L"." +
+           std::to_wstring(LOWORD(version.dwProductVersionLS));
+}
+
+Installation inFolder(Tool tool, const fs::path& folder) {
+    if (folder.empty()) return {};
+    for (const auto name : toolInfo(tool).executables) {
+        if (!name.empty()) {
+            if (auto found = detectExecutable(tool, folder / name)) return found;
+        }
+    }
+    return {};
+}
+
+bool matchesProduct(Tool tool, std::wstring_view name) {
+    const auto prefix = [&](std::wstring_view candidate) {
+        return name.size() >= candidate.size() && equal(name.substr(0, candidate.size()), candidate);
+    };
+    switch (tool) {
+    case Tool::Codex: return equal(name, L"ChatGPT") || equal(name, L"Codex");
+    case Tool::Claude: return equal(name, L"Claude") || equal(name, L"Claude Desktop");
+    case Tool::DeepSeek: return equal(name, L"DeepSeek Harness");
+    case Tool::CodeBuddy: return prefix(L"CodeBuddy") || prefix(L"WorkBuddy Code");
+    case Tool::Switch: return equal(name, L"CC Switch");
+    }
+    return false;
+}
+
+Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view) {
+    HKEY parent = nullptr;
+    if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                      0, KEY_READ | view, &parent) != ERROR_SUCCESS) return {};
+    Installation result;
+    for (DWORD index = 0; !result; ++index) {
+        wchar_t key[512]{};
+        DWORD length = std::size(key);
+        const auto status = RegEnumKeyExW(parent, index, key, &length, nullptr, nullptr, nullptr, nullptr);
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        if (status != ERROR_SUCCESS || !matchesProduct(tool, registryString(parent, key, L"DisplayName"))) continue;
+
+        result = inFolder(tool, registryString(parent, key, L"InstallLocation"));
+        if (!result) {
+            auto icon = registryString(parent, key, L"DisplayIcon");
+            if (const auto at = icon.find_last_of(L','); at != std::wstring::npos) icon.resize(at);
+            if (icon.starts_with(L'"') && icon.ends_with(L'"') && icon.size() > 1) icon = icon.substr(1, icon.size() - 2);
+            result = detectExecutable(tool, icon);
+        }
+        if (result) {
+            auto version = registryString(parent, key, L"DisplayVersion");
+            if (!version.empty()) result.version = std::move(version);
+        }
+    }
+    RegCloseKey(parent);
+    return result;
+}
+
+Installation fromPackage(const wchar_t* family) {
+    UINT32 count = 0, length = 0;
+    if (GetPackagesByPackageFamily(family, &count, nullptr, &length, nullptr) != ERROR_INSUFFICIENT_BUFFER ||
+        !count || !length) return {};
+    std::vector<PWSTR> packages(count);
+    std::vector<wchar_t> names(length);
+    if (GetPackagesByPackageFamily(family, &count, packages.data(), &length, names.data()) != ERROR_SUCCESS) return {};
+
+    Installation result;
+    UINT64 newest = 0;
+    using ReadIds = LONG(WINAPI*)(PACKAGE_INFO_REFERENCE, UINT32*, BYTE*, UINT32*);
+    static const ReadIds readIds = [] {
+        const auto function = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetPackageApplicationIds");
+        ReadIds typed = nullptr;
+        static_assert(sizeof(typed) == sizeof(function));
+        memcpy(&typed, &function, sizeof(typed));
+        return typed;
+    }();
+    for (UINT32 index = 0; index < count; ++index) {
+        const auto name = packages[index];
+        UINT32 dataSize = 0;
+        if (PackageIdFromFullName(name, 0, &dataSize, nullptr) != ERROR_INSUFFICIENT_BUFFER) continue;
+        std::vector<BYTE> data(dataSize);
+        if (PackageIdFromFullName(name, 0, &dataSize, data.data()) != ERROR_SUCCESS) continue;
+        const auto version = reinterpret_cast<const PACKAGE_ID*>(data.data())->version;
+        if (result && version.Version <= newest) continue;
+        UINT32 pathSize = 0;
+        if (GetPackagePathByFullName(name, &pathSize, nullptr) != ERROR_INSUFFICIENT_BUFFER) continue;
+        std::vector<wchar_t> path(pathSize);
+        if (GetPackagePathByFullName(name, &pathSize, path.data()) != ERROR_SUCCESS) continue;
+
+        std::wstring appId = std::wstring(family) + L"!App";
+        PACKAGE_INFO_REFERENCE reference{};
+        if (readIds && OpenPackageInfoByFullName(name, 0, &reference) == ERROR_SUCCESS) {
+            UINT32 idsSize = 0, idsCount = 0;
+            if (readIds(reference, &idsSize, nullptr, &idsCount) == ERROR_INSUFFICIENT_BUFFER && idsSize) {
+                std::vector<BYTE> ids(idsSize);
+                if (readIds(reference, &idsSize, ids.data(), &idsCount) == ERROR_SUCCESS && idsCount) {
+                    appId = reinterpret_cast<PCWSTR*>(ids.data())[0];
+                }
+            }
+            ClosePackageInfo(reference);
+        }
+        result = {path.data(), {}, std::move(appId),
+                  std::to_wstring(version.Major) + L"." + std::to_wstring(version.Minor) + L"." +
+                  std::to_wstring(version.Build) + L"." + std::to_wstring(version.Revision)};
+        newest = version.Version;
+    }
+    return result;
+}
+
+fs::path protocolHandler() {
+    const auto command = registryString(HKEY_CLASSES_ROOT, L"ccswitch\\shell\\open\\command", nullptr);
+    if (command.empty()) return {};
+    int arguments = 0;
+    const auto argv = CommandLineToArgvW(command.c_str(), &arguments);
+    if (!argv) return {};
+    fs::path result;
+    if (arguments == 2 && std::wstring_view(argv[1]) == L"%1") result = argv[0];
+    LocalFree(argv);
+    return result;
+}
+
+std::array<int, 3> versionParts(const std::wstring& version) {
+    std::array<int, 3> parts{};
+    const wchar_t* begin = version.c_str();
+    if (*begin == L'v') ++begin;
+    for (int& part : parts) {
+        wchar_t* end = nullptr;
+        part = static_cast<int>(std::wcstol(begin, &end, 10));
+        if (end == begin || *end != L'.') break;
+        begin = end + 1;
+    }
+    return parts;
+}
+
+} // namespace
+
+const ToolInfo& toolInfo(Tool tool) { return tools.at(static_cast<unsigned>(tool)); }
+fs::path localAppData() { return knownFolder(FOLDERID_LocalAppData); }
+fs::path userHome() { return knownFolder(FOLDERID_Profile); }
+fs::path appDataDirectory() { return localAppData() / L"AI Access Assistant"; }
+
+fs::path modulePath() {
+    std::wstring buffer(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (!length || length >= buffer.size()) return {};
+    buffer.resize(length);
+    return buffer;
+}
+
+bool usableInstallPath(const fs::path& path, std::uint64_t requiredSpace) {
+    if (!path.is_absolute() || path == path.root_path() ||
+        GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED) return false;
+    ULARGE_INTEGER available{};
+    if (!GetDiskFreeSpaceExW(path.root_path().c_str(), &available, nullptr, nullptr) ||
+        available.QuadPart < requiredSpace) return false;
+
+    auto ancestor = path;
+    for (;;) {
+        const auto attributes = GetFileAttributesW(ancestor.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+            break;
+        }
+        if (ancestor == ancestor.root_path() || GetLastError() == ERROR_ACCESS_DENIED) return false;
+        ancestor = ancestor.parent_path();
+    }
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) return false;
+    wchar_t suffix[40]{};
+    StringFromGUID2(guid, suffix, std::size(suffix));
+    const auto temp = ancestor / (std::wstring(L".ai-access-") + suffix + L".tmp");
+    const auto handle = CreateFileW(temp.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(handle);
+    return true;
+}
+
+fs::path defaultInstallPath(Tool tool) {
+    const auto& info = toolInfo(tool);
+    const DWORD drives = GetLogicalDrives();
+    for (int index = 25; index >= 0; --index) {
+        if (!(drives & (1u << index))) continue;
+        const std::wstring root{static_cast<wchar_t>(L'A' + index), L':', L'\\'};
+        const auto candidate = fs::path(root) / L"AI工具" / L"Tools" / info.folder;
+        if (usableInstallPath(candidate, info.requiredSpace)) return candidate;
+    }
+    return appDataDirectory() / L"Tools" / info.folder;
+}
+
+Installation detectExecutable(Tool tool, const fs::path& file) {
+    if (!file.is_absolute() || !fileExists(file)) return {};
+    const auto name = file.filename().wstring();
+    for (const auto expected : toolInfo(tool).executables) {
+        if (!expected.empty() && equal(name, expected)) {
+            return {file.parent_path(), file, {}, fileVersion(file)};
+        }
+    }
+    return {};
+}
+
+Installation detectInstallation(Tool tool, const fs::path& preferred) {
+    if (auto result = detectExecutable(tool, preferred)) return result;
+    if (auto result = inFolder(tool, preferred)) return result;
+    if (tool == Tool::Codex) {
+        if (auto result = fromPackage(L"OpenAI.Codex_2p2nqsd0c76g0")) return result;
+        if (auto result = fromPackage(L"OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0")) return result;
+    }
+    if (tool == Tool::Claude) {
+        if (auto result = fromPackage(L"Claude_pzs8sxrjxfjjc")) return result;
+    }
+    if (tool == Tool::Switch) {
+        if (auto result = detectExecutable(tool, protocolHandler())) {
+            for (const auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+                const auto registered = fromUninstallRegistry(tool, root, KEY_WOW64_64KEY);
+                if (registered && equal(registered.executable.wstring(), result.executable.wstring()) &&
+                    !registered.version.empty()) result.version = registered.version;
+            }
+            return result;
+        }
+    }
+    for (const auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        for (const auto view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+            if (auto result = fromUninstallRegistry(tool, root, view)) return result;
+        }
+    }
+    const auto local = localAppData();
+    if (tool == Tool::Claude) {
+        if (auto result = inFolder(tool, local / L"AnthropicClaude")) return result;
+    }
+    if (tool == Tool::CodeBuddy) {
+        if (auto result = inFolder(tool, local / L"Programs" / L"CodeBuddy")) return result;
+    }
+    if (auto result = inFolder(tool, local / L"Programs" / toolInfo(tool).folder)) return result;
+    if (toolInfo(tool).configurablePath) {
+        return inFolder(tool, defaultInstallPath(tool));
+    }
+    return {};
+}
+
+bool supportsImport(const Installation& installation, Tool tool) {
+    if (!installation || tool == Tool::CodeBuddy) return false;
+    const auto handler = protocolHandler();
+    if (handler.empty() || !equal(handler.lexically_normal().wstring(),
+                                  installation.executable.lexically_normal().wstring())) return false;
+    const auto minimum = tool == Tool::Codex ? std::array{4, 0, 10} : std::array{4, 0, 26};
+    return versionParts(installation.version) >= minimum;
+}
+
+fs::path chooseExecutable(HWND owner, Tool tool) {
+    std::wstring buffer(32768, L'\0');
+    std::wstring filter = std::wstring(toolInfo(tool).name) + L" (*.exe)";
+    filter += std::wstring(L"\0*.exe\0\0", 8);
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter.c_str();
+    dialog.lpstrFile = buffer.data();
+    dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    dialog.lpstrTitle = L"定位桌面应用";
+    return GetOpenFileNameW(&dialog) ? fs::path(buffer.c_str()) : fs::path{};
+}
+
+fs::path chooseDirectory(HWND owner, const fs::path& current) {
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&dialog)))) return {};
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    dialog->SetTitle(L"选择安装目录");
+    IShellItem* initial = nullptr;
+    const auto parent = current.parent_path();
+    if (SUCCEEDED(SHCreateItemFromParsingName(parent.c_str(), nullptr, IID_PPV_ARGS(&initial)))) {
+        dialog->SetFolder(initial);
+        initial->Release();
+    }
+    fs::path result;
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                result = path;
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return result;
+}
+
+bool openShell(const std::wstring& target) {
+    return reinterpret_cast<INT_PTR>(
+               ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+
+bool launchApplication(const Installation& installation) {
+    if (installation.appId.empty()) {
+        if (!fileExists(installation.executable)) return false;
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", installation.executable.c_str(),
+                                                        nullptr, installation.path.c_str(), SW_SHOWNORMAL)) > 32;
+    }
+    IApplicationActivationManager* manager = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&manager)))) return false;
+    DWORD process = 0;
+    const auto status = manager->ActivateApplication(installation.appId.c_str(), nullptr, AO_NONE, &process);
+    manager->Release();
+    return SUCCEEDED(status) && process != 0;
+}
+
+std::wstring readPreference(std::wstring_view key) {
+    return registryString(HKEY_CURRENT_USER, preferences, std::wstring(key).c_str());
+}
+
+bool writePreference(std::wstring_view key, const std::wstring& value) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, preferences, std::wstring(key).c_str(), REG_SZ,
+                           value.c_str(), static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+std::wstring environment(std::wstring_view name) {
+    const std::wstring key(name);
+    const DWORD length = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
+    if (!length) return {};
+    std::wstring result(length, L'\0');
+    const auto copied = GetEnvironmentVariableW(key.c_str(), result.data(), length);
+    if (copied >= length) return {};
+    result.resize(copied);
+    return result;
+}
+
+std::string utf8(std::wstring_view value) {
+    if (value.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+                                         static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (!size) return {};
+    std::string result(size, '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                        result.data(), size, nullptr, nullptr);
+    return result;
+}
+
+std::wstring wide(std::string_view value) {
+    if (value.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                         static_cast<int>(value.size()), nullptr, 0);
+    if (!size) return {};
+    std::wstring result(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                        result.data(), size);
+    return result;
+}
+
+} // namespace ai
