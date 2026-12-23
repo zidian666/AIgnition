@@ -1,0 +1,179 @@
+#include "configuration.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <iostream>
+
+namespace {
+
+using namespace ai;
+using Json = nlohmann::json;
+
+void require(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+void rejects(const auto& action, const char* message) {
+    try {
+        action();
+    } catch (const UserError&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+struct TestFolder {
+    fs::path path = uniqueChild(fs::temp_directory_path(), L"AiAccessTests-");
+    TestFolder() {
+        if (!fs::create_directory(path)) throw std::runtime_error("Could not create test directory");
+    }
+    ~TestFolder() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+};
+
+constexpr auto mockKey = "test-key+test&value=?";
+
+std::string payload(std::string_view protocol, std::string_view address, std::string_view model,
+                    std::string_view key = mockKey) {
+    return Json{{"base_url", address}, {"api_key", key}, {"model", model}, {"protocol", protocol}}.dump();
+}
+
+void testGatewayContract() {
+    const auto codex = parseGatewayConfig(Tool::Codex, payload("openai_responses", "https://example.invalid/", "gpt-test"));
+    require(codex.baseUrl == "https://example.invalid/v1", "Responses base was not normalized");
+    require(inferenceUrl(codex) == "https://example.invalid/v1/responses", "Responses path differs");
+
+    const auto claude = parseGatewayConfig(Tool::Claude,
+        payload("anthropic", "https://example.invalid/anthropic/v1/messages", "claude-sonnet-test"));
+    require(claude.baseUrl == "https://example.invalid/anthropic", "Anthropic base was not normalized");
+    require(inferenceUrl(claude) == "https://example.invalid/anthropic/v1/messages", "Messages path differs");
+    const auto url = utf8(importLink(Tool::Claude, claude, false));
+    require(url.find("app=claude-desktop") != url.npos, "Claude Desktop target differs");
+    require(url.find("apiKey=test-key%2Btest%26value%3D%3F") != url.npos, "Deep link escaping differs");
+    require(url.ends_with("&enabled=false"), "Deep link must preserve the user choice");
+
+    rejects([&] { parseGatewayConfig(Tool::Codex, payload("openai_chat", "https://example.invalid", "m")); },
+            "Unsupported desktop protocol was accepted");
+    rejects([&] { parseGatewayConfig(Tool::Codex, payload("openai_responses", "http://example.invalid", "m")); },
+            "Plain HTTP endpoint was accepted");
+    rejects([&] { parseGatewayConfig(Tool::Codex, payload("openai_responses", "https://a:b@example.invalid", "m")); },
+            "URL credentials were accepted");
+    rejects([&] { parseGatewayConfig(Tool::Codex, payload("openai_responses", "https://example.invalid", "m", "bad\r\nX: value")); },
+            "Header control characters were accepted");
+    const auto expired = parseGatewayConfig(Tool::DeepSeek,
+        R"({"base_url":"https://example.invalid","api_key":"fake","protocol":"openai_chat","model":"m","expires_at":1})");
+    require(expired.expired(), "Past expiry was not detected");
+}
+
+void testVault(const fs::path& folder) {
+    const auto config = parseGatewayConfig(Tool::CodeBuddy,
+        payload("openai_chat", "https://example.invalid/v1/chat/completions", "desk-model"));
+    saveConfiguration(Tool::CodeBuddy, config, folder);
+    const auto raw = readFile(folder / L"codebuddy-ide.json", 1024 * 1024);
+    require(raw.find(mockKey) == raw.npos, "The assistant cache contains a plaintext API Key");
+    require(raw.find("https://example.invalid/v1") != raw.npos, "The API address is not readable");
+    require(loadConfiguration(Tool::CodeBuddy, folder)->key == mockKey, "DPAPI round trip failed");
+    require(!loadConfiguration(Tool::Claude, folder), "Credentials were shared across desktop tools");
+    rejects([] { unprotect("deadbeef"); }, "Damaged credential unexpectedly decrypted");
+}
+
+void testDesktopConfigurationDetection(const fs::path& folder) {
+    const auto previousCodex = environment(L"CODEX_HOME");
+    const auto previousDeepSeek = environment(L"DSH_HOME");
+    const auto codex = folder / L"Codex";
+    const auto dsh = folder / L"DeepSeek";
+    struct RestoreEnvironment {
+        std::wstring codex;
+        std::wstring deepSeek;
+        ~RestoreEnvironment() {
+            SetEnvironmentVariableW(L"CODEX_HOME", codex.empty() ? nullptr : codex.c_str());
+            SetEnvironmentVariableW(L"DSH_HOME", deepSeek.empty() ? nullptr : deepSeek.c_str());
+        }
+    } restore{previousCodex, previousDeepSeek};
+    require(SetEnvironmentVariableW(L"CODEX_HOME", codex.c_str()) &&
+            SetEnvironmentVariableW(L"DSH_HOME", dsh.c_str()), "Could not isolate desktop profiles");
+
+    const auto codexConfig = parseGatewayConfig(Tool::Codex,
+        payload("openai_responses", "https://example.invalid/v1", "desk-model"));
+    const std::string before =
+        "model_provider = \"custom\"\nmodel = 'desk-model'\n[model_providers.custom]\n"
+        "base_url = \"https://example.invalid/v1\"\nexperimental_bearer_token = \"";
+    writeFileAtomic(codex / L"config.toml", before + mockKey + "\" # token\n");
+    require(configurationMatches(Tool::Codex, codexConfig), "Active Codex provider could not be detected");
+    writeFileAtomic(codex / L"config.toml", before + "replacement\"\n");
+    require(!configurationMatches(Tool::Codex, codexConfig), "Old Codex credentials appeared configured");
+
+    const auto deepSeekConfig = parseGatewayConfig(Tool::DeepSeek,
+        payload("openai_chat", "https://example.invalid/v1", "desk-model"));
+    const auto patch = dsh / L"profiles" / L"desktop" / L"cordis.patch.yml";
+    const std::string profiles =
+        "- id: llm-pi-ai\n  config:\n    providers:\n      gateway:\n"
+        "        baseURL: https://example.invalid/v1\n        apiKeyEnv: CC_SWITCH_DSH_GATEWAY\n"
+        "        models:\n        - id: desk-model\n";
+    writeFileAtomic(patch, profiles);
+    writeFileAtomic(dsh / L".credentials.yaml", std::string("refs:\n  CC_SWITCH_DSH_GATEWAY: '") + mockKey + "'\n");
+    require(configurationMatches(Tool::DeepSeek, deepSeekConfig), "Desktop DeepSeek provider could not be detected");
+    writeFileAtomic(dsh / L".credentials.yaml", std::string("refs:\n  CC_SWITCH_DSH_OTHER: '") + mockKey + "'\n");
+    require(!configurationMatches(Tool::DeepSeek, deepSeekConfig), "Credential from another provider was accepted");
+}
+
+void testCodeBuddyRestore(const fs::path& folder) {
+    const auto models = folder / L"CodeBuddy" / L"models.json";
+    const auto backup = folder / L"Backups";
+    const auto load = [&] { return Json::parse(readFile(models, 1024 * 1024)); };
+    const Json original = Json::parse(R"({
+      "theme": "original",
+      "models": [{"id":"other","url":"https://old.invalid/v1/chat/completions"}],
+      "availableModels": ["other"]
+    })");
+    writeFileAtomic(models, original.dump());
+    auto config = parseGatewayConfig(Tool::CodeBuddy, payload("openai_chat", "https://example.invalid/v1", "desk-model"));
+    applyCodeBuddy(config, models, backup);
+    auto applied = load();
+    require(applied.at("models").size() == 2 && applied.at("models")[0] == original.at("models")[0],
+            "Applying configuration changed an unrelated model");
+    require(applied.at("availableModels") == Json::array({"other", "desk-model"}), "Model was not added to the picker");
+    const auto restoreData = readFile(backup / L"codebuddy-models.backup", 1024 * 1024);
+    require(restoreData.find(mockKey) == restoreData.npos, "Restore record was not encrypted");
+
+    config.key = "replacement-test-key";
+    applyCodeBuddy(config, models, backup);
+    applied = load();
+    require(applied.at("models").size() == 2 && applied.at("models")[1].at("apiKey") == config.key,
+            "Reconfiguration created a duplicate model");
+    applied["unrelated-edit"] = true;
+    writeFileAtomic(models, applied.dump());
+    restoreCodeBuddy(models, backup);
+    auto expected = original;
+    expected["unrelated-edit"] = true;
+    require(load() == expected, "Restore discarded unrelated settings");
+    require(!hasCodeBuddyBackup(backup), "Restore record persisted after restoring");
+
+    applyCodeBuddy(config, models, backup);
+    applied = load();
+    applied.at("models")[1]["url"] = "https://changed.invalid/v1/chat/completions";
+    writeFileAtomic(models, applied.dump());
+    rejects([&] { restoreCodeBuddy(models, backup); }, "Restore overwrote a model edited outside the assistant");
+    require(load() == applied, "A conflicted restore changed the file");
+}
+
+} // namespace
+
+int main() {
+    try {
+        const TestFolder folder;
+        testGatewayContract();
+        testVault(folder.path);
+        testDesktopConfigurationDetection(folder.path);
+        testCodeBuddyRestore(folder.path);
+        std::cout << "Activation contract, DPAPI, desktop detection, and CodeBuddy merge/restore passed\n";
+        return 0;
+    } catch (const UserError& error) {
+        std::cerr << utf8(error.message()) << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+    }
+    return 1;
+}

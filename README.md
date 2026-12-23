@@ -1,0 +1,72 @@
+# AI 接入助手
+
+Windows x64 免安装配置助手。窗口有桌面工具、管理工具、激活码和启动四行，支持 ChatGPT 桌面应用中的 Codex、Claude Desktop、DeepSeek Harness 桌面版和 CodeBuddy IDE。
+
+## 构建与运行
+
+需要 Windows 10 1809 或更新版本、CMake 3.24+、支持 C++20 的 MinGW-w64 或 MSVC，以及 Ninja。使用 MSVC 时，从 x64 开发者命令提示符运行。
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+.\build\AiAccessAssistant.exe
+```
+
+构建产物为 `build/AiAccessAssistant.exe`。C++ 运行时静态链接，运行助手使用 Windows 自带的组件。解析 JSON 的构建依赖已随源码提供，构建时可以离线。下载桌面应用以及访问网关需要网络。
+
+## 使用流程
+
+1. 选择桌面工具。已安装的应用会显示版本和路径。检测不到时，可以安装或手动定位。支持选目录的安装器默认使用盘符最大的可写本地固定盘，空间不足时回退到当前用户的本地应用数据目录。
+2. 需要 CC Switch 的工具会显示该管理工具的安装状态和导入能力。助手可以下载已校验的便携版。Codex 的安装由 Microsoft Store 完成。Claude 的官方安装器有系统授权步骤，直链不可用时尝试官方列出的 Microsoft Store 入口。DeepSeek 和 CodeBuddy 会打开各自的安装向导并传入所选目录。
+3. 输入激活码并点击「获取 API 配置」。点击「配置」后，Codex、Claude Desktop 和 DeepSeek 通过 CC Switch 的供应商导入确认框应用配置，CodeBuddy IDE 则更新用户级 `models.json`。Claude Desktop 使用第三方推理模式。DeepSeek 和 CodeBuddy 首次应用后，在桌面应用的模型菜单里选择新模型。
+4. 「测试连接」使用获取的协议、模型和 Key 发出一次最小推理请求，可能产生少量用量。「启动」打开对应的桌面应用。最终验证时，在桌面应用内另发一次请求，并在网关日志确认它走的是所配置的路由。
+
+CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他模型和设置。若该条目已被用户修改，界面会提示先检查冲突。通过 CC Switch 导入的配置使用 CC Switch 切回原供应商，或在 DeepSeek 的管理页移除该供应商。Codex 检测到现有登录时会提示先在 CC Switch 开启保留官方登录。
+
+安装包下载和商店入口检测都使用 WinHTTP 直连。官方渠道不可达时，界面显示「普通网络不能下载」。商店页面可达代表入口可打开，实际安装结果以 Windows 商店为准。
+
+## 激活接口
+
+把完整 HTTPS 接口地址写入 EXE 同目录的 UTF-8 `activation-endpoint.txt`，也可以通过环境变量 `AI_ACCESS_ACTIVATION_URL` 提供。环境变量优先。接口地址应是最终地址，激活和推理请求都会校验 TLS 证书。
+
+助手发送 `POST` 请求，使用 `Content-Type: application/json`。
+
+```json
+{
+  "activation_code": "example-activation-code",
+  "tool": "codex",
+  "client_version": "0.1.0"
+}
+```
+
+成功时返回 HTTP 200 和下列字段。 `expires_at` 是可选的 Unix 时间秒数。激活码失效或无权领取时，服务端可返回 401、403 或 410。重复请求可按激活码和工具查询同一有效授权，避免因网络重试重复发放。
+
+```json
+{
+  "base_url": "https://api.example.com/v1",
+  "protocol": "openai_responses",
+  "api_key": "example-gateway-key",
+  "model": "your-model-id",
+  "auth": "bearer",
+  "expires_at": 1893456000
+}
+```
+
+| 工具 ID | 协议 |
+| --- | --- |
+| `codex` | `openai_responses`，使用该版本桌面应用可识别的模型 ID |
+| `claude-desktop` | `anthropic` 和 `bearer`，提供 Claude Desktop 直连支持的模型 ID |
+| `dsh` | `openai_chat`、`openai_responses` 或 `anthropic` |
+| `codebuddy-ide` | `openai_chat` |
+
+助手在 `%LOCALAPPDATA%\AI Access Assistant` 内以明文保存 API 地址、协议和模型，以当前用户的 Windows DPAPI 加密 API Key 和 CodeBuddy 恢复记录。导入后，CC Switch 和对应软件按自己的格式保存供应商凭证，部分应用配置文件会包含明文 Key。请选择可单独撤销、有权限和额度限制的中转站 Key。
+
+## 上游安装与配置文档
+
+- [ChatGPT 桌面应用部署](https://learn.chatgpt.com/docs/enterprise/windows-deployment) · [Windows 网关配置](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-the-windows-app)
+- [Claude Desktop 安装与第三方推理](https://claude.com/docs/third-party/claude-desktop/installation) · [LLM 网关](https://claude.com/docs/third-party/claude-desktop/gateway)
+- [DeepSeek Harness Windows 安装](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.zh.md)
+- [CodeBuddy IDE 模型配置](https://www.codebuddy.cn/docs/ide/Features/models) · [CodeBuddy CN 发布清单](https://github.com/microsoft/winget-pkgs/tree/master/manifests/t/Tencent/CodeBuddy/CN/1.106.1)
+- [CC Switch 安装](https://github.com/farion1231/cc-switch#download--installation) · [深链接协议](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/zh/5-faq/5.3-deeplink.md)
+- [nlohmann/json v3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0)，MIT 许可随归档提供

@@ -4,7 +4,8 @@
 
 namespace ai {
 
-std::wstring importLink(Tool tool, const GatewayConfig& config);
+std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfterImport = true);
+bool codexImportNeedsLoginProtection();
 bool configurationMatches(Tool tool, const GatewayConfig& config);
 fs::path codeBuddyModels();
 bool hasCodeBuddyBackup(const fs::path& storage);

@@ -369,8 +369,13 @@ fs::path chooseDirectory(HWND owner, const fs::path& current) {
 }
 
 bool openShell(const std::wstring& target) {
-    return reinterpret_cast<INT_PTR>(
-               ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    SHELLEXECUTEINFOW request{};
+    request.cbSize = sizeof(request);
+    request.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    request.lpVerb = L"open";
+    request.lpFile = target.c_str();
+    request.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&request) != FALSE;
 }
 
 bool launchApplication(const Installation& installation) {
@@ -382,6 +387,7 @@ bool launchApplication(const Installation& installation) {
     IApplicationActivationManager* manager = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&manager)))) return false;
+    CoAllowSetForegroundWindow(manager, nullptr);
     DWORD process = 0;
     const auto status = manager->ActivateApplication(installation.appId.c_str(), nullptr, AO_NONE, &process);
     manager->Release();

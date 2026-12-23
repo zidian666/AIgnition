@@ -4,6 +4,7 @@
 #include <objbase.h>
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <optional>
@@ -28,9 +29,16 @@ struct Url {
     INTERNET_PORT port;
 };
 
+class NetworkError : public UserError {
+public:
+    using UserError::UserError;
+};
+
 std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery) {
-    if (address.empty() || address.size() > 4096 ||
-        address.find_first_of(L"\r\n\t \\#") != address.npos) return std::nullopt;
+    if (address.empty() || address.size() > 4096 || address.find_first_of(L"\\#") != address.npos ||
+        std::any_of(address.begin(), address.end(), [](wchar_t c) { return c <= 0x20 || c == 0x7f; })) {
+        return std::nullopt;
+    }
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
     parts.dwSchemeLength = parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength =
@@ -49,16 +57,17 @@ std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery) {
 void checkHttp(BOOL succeeded) {
     if (succeeded) return;
     const auto code = GetLastError();
-    if (code == ERROR_WINHTTP_TIMEOUT) throw UserError(L"网络请求超时，请检查连接后重试。");
-    if (code == ERROR_WINHTTP_SECURE_FAILURE) throw UserError(L"HTTPS 证书验证失败。");
-    throw UserError(L"网络请求失败（Windows 错误 " + std::to_wstring(code) + L"）。");
+    if (code == ERROR_WINHTTP_TIMEOUT) throw NetworkError(L"网络请求超时。");
+    if (code == ERROR_WINHTTP_SECURE_FAILURE) throw NetworkError(L"HTTPS 证书验证失败。");
+    throw NetworkError(L"网络请求失败（Windows 错误 " + std::to_wstring(code) + L"）。");
 }
 
 DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring_view headers,
                std::string_view body, bool download, std::uint64_t limit, const auto& receive) {
     const auto url = parseUrl(address, download);
     if (!url) throw UserError(L"服务地址必须是有效的 HTTPS 地址。");
-    const Internet session(WinHttpOpen(L"AI-Access-Assistant/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    const DWORD access = download ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    const Internet session(WinHttpOpen(L"AI-Access-Assistant/0.1", access,
                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     checkHttp(session.handle != nullptr);
     checkHttp(WinHttpSetTimeouts(session, 8000, 10000, 15000, 15000));
@@ -93,7 +102,7 @@ DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring
         if (!count) break;
         total += count;
         if (total > limit) throw UserError(L"响应大小超出限制。");
-        if (Clock::now() > deadline) throw UserError(L"接收响应超时。");
+        if (Clock::now() > deadline) throw NetworkError(L"接收响应超时。");
         if (!receive(std::string_view(buffer.data(), count))) break;
     }
     return status;
@@ -116,14 +125,29 @@ Response httpsRequest(std::wstring_view method, std::wstring_view url, std::wstr
 void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit) {
     std::ofstream output(file, std::ios::binary | std::ios::trunc);
     if (!output) throw UserError(L"无法创建安装包下载文件。");
-    const auto status = transfer(L"GET", url, {}, {}, true, limit, [&](std::string_view chunk) {
-        output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-        if (!output) throw UserError(L"写入安装包失败，请检查磁盘空间。");
-        return true;
-    });
+    DWORD status = 0;
+    try {
+        status = transfer(L"GET", url, {}, {}, true, limit, [&](std::string_view chunk) {
+            output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            if (!output) throw UserError(L"写入安装包失败，请检查磁盘空间。");
+            return true;
+        });
+    } catch (const NetworkError& error) {
+        throw DownloadError(L"普通网络不能下载。 " + error.message());
+    }
     output.close();
     if (!output) throw UserError(L"保存安装包失败。");
-    if (status != 200) throw UserError(L"下载失败（HTTP " + std::to_wstring(status) + L"）。");
+    if (status != 200) throw DownloadError(L"普通网络不能下载（HTTP " + std::to_wstring(status) + L"）。");
+}
+
+bool directEndpointReachable(std::wstring_view url) {
+    try {
+        const auto status = transfer(L"GET", url, L"Range: bytes=0-4095\r\n", {}, true, 65536,
+                                     [](std::string_view) { return false; });
+        return status == 200 || status == 206;
+    } catch (const UserError&) {
+        return false;
+    }
 }
 
 std::string readFile(const fs::path& path, std::size_t limit) {

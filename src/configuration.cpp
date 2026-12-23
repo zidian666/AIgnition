@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <vector>
 
 namespace ai {
 namespace {
@@ -142,9 +143,16 @@ bool claudeMatches(const fs::path& local, const GatewayConfig& config) {
         return false;
     }
     const auto profile = readJson(library / wide(active + ".json"));
-    return profile.value("inferenceProvider", std::string{}) == "gateway" &&
-           profile.value("inferenceGatewayBaseUrl", std::string{}) == config.baseUrl &&
-           profile.value("inferenceGatewayApiKey", std::string{}) == config.key;
+    if (profile.value("inferenceProvider", std::string{}) != "gateway" ||
+        profile.value("inferenceGatewayBaseUrl", std::string{}) != config.baseUrl ||
+        profile.value("inferenceGatewayApiKey", std::string{}) != config.key) return false;
+    const auto models = profile.find("inferenceModels");
+    if (models == profile.end() || !models->is_array()) return false;
+    return std::any_of(models->begin(), models->end(), [&](const Json& model) {
+        const auto name = model.is_string() ? model.get<std::string>() :
+                          model.is_object() ? model.value("name", std::string{}) : std::string{};
+        return name == config.model || "anthropic/" + name == config.model;
+    });
 }
 
 fs::path homeWithOverride(const wchar_t* variable, const wchar_t* folder) {
@@ -156,17 +164,54 @@ fs::path homeWithOverride(const wchar_t* variable, const wchar_t* folder) {
 bool deepSeekMatches(const fs::path& home, const GatewayConfig& config) {
     const auto patch = home / L"profiles" / L"desktop" / L"cordis.patch.yml";
     if (!fs::exists(patch)) return false;
-    const auto contents = readFile(patch, configLimit);
-    const auto endpoint = contents.find(config.baseUrl);
-    if (endpoint == contents.npos || contents.find(config.model, endpoint) == contents.npos) return false;
-    if (contents.find(config.key, endpoint) != contents.npos) return true;
-    const auto credentials = home / L".credentials.yaml";
-    return fs::exists(credentials) && readFile(credentials, configLimit).find(config.key) != std::string::npos;
+    const auto scalar = [](std::string_view value) {
+        value = trim(value);
+        if (value.starts_with('"') || value.starts_with('\'')) return tomlString(value);
+        if (const auto comment = value.find(" #"); comment != value.npos) value = trim(value.substr(0, comment));
+        return std::string(value);
+    };
+    const auto credentialMatches = [&](std::string_view reference) {
+        if (!reference.starts_with("CC_SWITCH_DSH_")) return false;
+        const auto file = home / L".credentials.yaml";
+        if (!fs::exists(file)) return false;
+        std::istringstream input(readFile(file, configLimit));
+        std::string line;
+        while (std::getline(input, line)) {
+            const auto split = line.find(':');
+            if (split != line.npos && scalar(std::string_view(line).substr(0, split)) == reference &&
+                scalar(std::string_view(line).substr(split + 1)) == config.key) return true;
+        }
+        return false;
+    };
+
+    // CC Switch emits block-style YAML for the providers it imports.
+    std::istringstream input(readFile(patch, configLimit));
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(input, line);) {
+        if (!trim(line).empty() && !trim(line).starts_with('#')) lines.push_back(std::move(line));
+    }
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto base = trim(lines[index]);
+        if (!base.starts_with("baseURL:") || scalar(base.substr(8)) != config.baseUrl) continue;
+        const auto indent = lines[index].find_first_not_of(' ');
+        auto start = index;
+        while (start && lines[start - 1].find_first_not_of(' ') >= indent) --start;
+        bool model = false;
+        bool key = false;
+        for (std::size_t row = start; row < lines.size() && lines[row].find_first_not_of(' ') >= indent; ++row) {
+            const auto field = trim(lines[row]);
+            if (field.starts_with("- id:") && scalar(field.substr(5)) == config.model) model = true;
+            if (field.starts_with("apiKey:") && scalar(field.substr(7)) == config.key) key = true;
+            if (field.starts_with("apiKeyEnv:") && credentialMatches(scalar(field.substr(10)))) key = true;
+            if (model && key) return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
 
-std::wstring importLink(Tool tool, const GatewayConfig& config) {
+std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfterImport) {
     if (tool == Tool::CodeBuddy || tool == Tool::Switch) throw UserError(L"当前应用使用独立配置方式。");
     if (tool == Tool::Claude) {
         std::string_view model = config.model;
@@ -179,9 +224,22 @@ std::wstring importLink(Tool tool, const GatewayConfig& config) {
     const auto link = "ccswitch://v1/import?resource=provider&app=" + std::string(toolInfo(tool).id) +
         "&name=" + urlencode(utf8(L"AI 接入助手")) + "&endpoint=" + urlencode(config.baseUrl) +
         "&apiKey=" + urlencode(config.key) + "&model=" + urlencode(config.model) +
-        "&apiFormat=" + urlencode(config.protocol) + "&enabled=true";
+        "&apiFormat=" + urlencode(config.protocol) + (enableAfterImport ? "&enabled=true" : "&enabled=false");
     if (link.size() > 16000) throw UserError(L"所获配置太长，无法交给 CC Switch。");
     return wide(link);
+}
+
+bool codexImportNeedsLoginProtection() {
+    if (!fs::exists(homeWithOverride(L"CODEX_HOME", L".codex") / L"auth.json")) return false;
+    const auto settings = userHome() / L".cc-switch" / L"settings.json";
+    if (fs::exists(settings)) {
+        try {
+            return !readJson(settings).value("preserve_codex_official_auth_on_switch", false);
+        } catch (const std::exception&) {
+            return true;
+        }
+    }
+    return true;
 }
 
 bool configurationMatches(Tool tool, const GatewayConfig& config) {

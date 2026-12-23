@@ -19,6 +19,8 @@ constexpr auto codeBuddyHash = "849dc688336da8d79f12faef59fedc12a29935ecd922bdad
 constexpr wchar_t ccSwitchUrl[] =
     L"https://github.com/farion1231/cc-switch/releases/download/v4.0.60/CC-Switch-v4.0.60-Windows-Portable.zip";
 constexpr auto ccSwitchHash = "dbb039d205b5f53716e15f99ed3c5e78629b563ca9d33c78e7943cc629e930f0";
+constexpr wchar_t codexStorePage[] = L"https://apps.microsoft.com/detail/9PLM9XGG6VKS";
+constexpr wchar_t claudeStorePage[] = L"https://apps.microsoft.com/detail/9P6K58THS811?gl=CN&hl=zh-CN";
 
 struct TempDirectory {
     fs::path path;
@@ -154,11 +156,14 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination) {
 
 InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
     if (tool == Tool::Codex) {
+        if (!directEndpointReachable(codexStorePage)) {
+            throw DownloadError(L"普通网络不能下载。Microsoft Store 的 ChatGPT 页面无法直连。");
+        }
         if (!openShell(L"ms-windows-store://pdp/?productid=9PLM9XGG6VKS") &&
-            !openShell(L"https://apps.microsoft.com/detail/9PLM9XGG6VKS")) {
+            !openShell(codexStorePage)) {
             throw UserError(L"无法打开 ChatGPT 的 Microsoft Store 页面。");
         }
-        return {true, {}};
+        return {true, {}, L"请在 Microsoft Store 中完成安装。"};
     }
 
     if (toolInfo(tool).configurablePath) requireEmptyDirectory(destination, tool);
@@ -170,14 +175,22 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
         unpackSwitch(zip, destination);
         auto installation = detectExecutable(tool, destination / L"cc-switch.exe");
         if (installation && installation.version.empty()) installation.version = L"4.0.60";
-        return {false, std::move(installation)};
+        return {false, std::move(installation), {}};
     }
 
     const auto installer = work.path / L"Setup.exe";
     std::wstring parameters;
     switch (tool) {
     case Tool::Claude:
-        downloadFile(L"https://claude.ai/api/desktop/win32/x64/setup/latest/redirect", installer, 400 * MiB);
+        try {
+            downloadFile(L"https://claude.ai/api/desktop/win32/x64/setup/latest/redirect", installer, 400 * MiB);
+        } catch (const DownloadError&) {
+            if (directEndpointReachable(claudeStorePage) &&
+                (openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage))) {
+                return {true, {}, L"普通网络不能下载 Claude 官方直链。已打开官方 Microsoft Store 入口。"};
+            }
+            throw;
+        }
         if (!signedBy(installer, L"Anthropic, PBC")) throw UserError(L"无法验证 Claude 安装程序的发布者。");
         break;
     case Tool::DeepSeek:
@@ -200,7 +213,7 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
     if (exitCode != 0 && !installation) {
         throw UserError(L"安装程序已取消或失败（退出码 " + std::to_wstring(exitCode) + L"）。");
     }
-    return {false, std::move(installation)};
+    return {false, std::move(installation), {}};
 }
 
 bool launchImport(const Installation& manager, Tool tool, const std::wstring& link) {

@@ -35,7 +35,7 @@ enum Control : int {
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     LocateManager, InstallManager, OpenManager,
     ActivationLabel, ActivationCode, ToggleMask, Acquire, Configure, ApiAddress,
-    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, EndControls
+    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, ToolPathNote, EndControls
 };
 
 std::wstring preferenceKey(std::wstring_view prefix, Tool tool) {
@@ -103,7 +103,7 @@ private:
     std::future<WorkResult> work_;
     Job job_ = Job::Acquire;
     Tool jobTool_ = Tool::Codex;
-    bool storePending_ = false;
+    std::optional<Tool> externalInstall_;
     bool applied_ = false;
     bool visibleCode_ = false;
 };
@@ -183,7 +183,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         const auto dc = reinterpret_cast<HDC>(w);
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(l));
         auto color = textColor;
-        if (control == ToolPath || control == ManagerPath || control == ApiAddress || control == Notice) color = muted;
+        if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice) color = muted;
         if ((control == ToolStatus && installed_) || (control == ManagerStatus && manager_) ||
             (control == ImportStatus && supportsImport(manager_, selected()))) color = success;
         if (control == ConfigurationStatus && applied_) color = verified_[static_cast<unsigned>(selected())] ? success : amber;
@@ -250,6 +250,7 @@ void Application::createControls() {
     SendMessageW(get(ToolSelector), CB_SETCURSEL, 0, 0);
     label(ToolStatus, L"");
     path(ToolPath);
+    label(ToolPathNote, L"不支持配置安装路径");
     button(ChooseToolPath, L"更改目录");
     button(LocateTool, L"手动定位");
     button(InstallTool, L"安装");
@@ -297,7 +298,7 @@ void Application::setFonts() {
         const auto control = static_cast<Control>(id);
         auto face = bodyFont_;
         if (control == ToolLabel || control == ManagerLabel || control == ActivationLabel || control == LaunchLabel) face = labelFont_;
-        if (control == ToolPath || control == ManagerPath || control == ApiAddress || control == Notice ||
+        if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
             control == Refresh || control == Restore) face = secondaryFont_;
         SendMessageW(get(control), WM_SETFONT, reinterpret_cast<WPARAM>(face), TRUE);
     }
@@ -317,7 +318,8 @@ void Application::layout() {
     place(ToolSelector, center, 27, 365, 182);
     place(ToolStatus, right, 27, 220, 34);
     place(InstallTool, 770, 27, 78, 34);
-    place(ToolPath, center, 67, 450, 26);
+    place(ToolPath, center, 64, 450, 22);
+    place(ToolPathNote, center, 85, 450, 17);
     place(ChooseToolPath, 622, 66, 98, 28);
     place(LocateTool, 734, 66, 114, 28);
 
@@ -426,10 +428,11 @@ void Application::redraw() {
     const bool canImport = supportsImport(manager_, tool);
     const bool canUse = config_ && !config_->expired();
     set(ToolStatus, versionLabel(installed_));
-    std::wstring toolPath = L"不支持配置安装路径";
-    if (installed_ && info.configurablePath) toolPath = installed_.path.wstring();
+    std::wstring toolPath;
+    if (installed_) toolPath = installed_.path.wstring();
     else if (info.configurablePath) toolPath = destination(tool).wstring();
     set(ToolPath, toolPath);
+    show(ToolPathNote, !info.configurablePath);
     if (installed_ && !info.configurablePath) {
         SetWindowTextW(get(ChooseToolPath), L"查看路径");
     } else {
@@ -437,7 +440,7 @@ void Application::redraw() {
     }
     show(ChooseToolPath, (!installed_ && info.configurablePath) || (installed_ && !info.configurablePath));
     show(InstallTool, !installed_);
-    set(InstallTool, storePending_ && tool == Tool::Codex ? L"打开商店" : L"安装");
+    set(InstallTool, externalInstall_ == tool && tool == Tool::Codex ? L"打开商店" : L"安装");
     show(LocateTool, true);
 
     set(ManagerStatus, versionLabel(manager_));
@@ -474,7 +477,8 @@ void Application::redraw() {
 void Application::notice(const std::wstring& value) { set(Notice, value); }
 
 void Application::launch(Tool tool, const Installation& installation) {
-    if (!installation || !launchApplication(installation)) {
+    if (!installation ||
+        ((tool != Tool::Codex || !openShell(L"codex://new")) && !launchApplication(installation))) {
         notice(L"启动失败，请刷新检测或手动定位应用。");
         return;
     }
@@ -554,11 +558,11 @@ void Application::onTimer() {
         if (work_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) finishJob();
         return;
     }
-    if (storePending_) {
-        if (detectInstallation(Tool::Codex, preferred(Tool::Codex))) {
-            storePending_ = false;
+    if (externalInstall_) {
+        if (detectInstallation(*externalInstall_, preferred(*externalInstall_))) {
+            externalInstall_.reset();
             refresh();
-            notice(L"已检测到 Microsoft Store 安装的 ChatGPT 桌面应用。");
+            notice(L"已检测到桌面应用安装完成。");
         }
     }
     if (config_ && pending_[static_cast<unsigned>(selected())]) {
@@ -590,8 +594,8 @@ void Application::finishJob() {
             break;
         case Job::Install:
             if (result.install && result.install->external) {
-                storePending_ = true;
-                notice(L"请在 Microsoft Store 中完成安装。");
+                externalInstall_ = jobTool_;
+                notice(result.install->guidance);
                 break;
             }
             if (result.install && result.install->installation && !result.install->installation.executable.empty()) {
@@ -661,12 +665,13 @@ void Application::configure() {
         const auto index = static_cast<unsigned>(tool);
         if (pending_[index] && MessageBoxW(window_, L"上一条导入还在等待确认。重新发起可能创建重复供应商。继续吗？",
                                            title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
-        if (!launchImport(manager_, tool, importLink(tool, *config_))) {
+        const bool preserveLogin = tool == Tool::Codex && codexImportNeedsLoginProtection();
+        if (!launchImport(manager_, tool, importLink(tool, *config_, !preserveLogin))) {
             throw UserError(L"CC Switch 无法打开导入窗口。");
         }
         pending_[index] = true;
-        notice(tool == Tool::Codex ? L"请在 CC Switch 中确认导入并切换。已有登录可在 CC Switch 设置里选择保留。" :
-               L"请在 CC Switch 中确认导入并启用配置。");
+        notice(preserveLogin ? L"请先导入供应商，再到 CC Switch 设置开启「保留官方登录」，然后切换。" :
+                              L"请在 CC Switch 中确认导入并启用配置。");
     }
     redraw();
 }

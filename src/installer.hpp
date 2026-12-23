@@ -7,6 +7,7 @@ namespace ai {
 struct InstallResult {
     bool external = false;
     Installation installation;
+    std::wstring guidance;
 };
 
 InstallResult installDesktopTool(Tool tool, const fs::path& destination);

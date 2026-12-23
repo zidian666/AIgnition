@@ -15,6 +15,11 @@ private:
     std::wstring message_;
 };
 
+class DownloadError : public UserError {
+public:
+    using UserError::UserError;
+};
+
 struct Response {
     DWORD status;
     std::string body;
@@ -24,6 +29,7 @@ bool validHttpsUrl(std::wstring_view url, bool allowQuery = false);
 Response httpsRequest(std::wstring_view method, std::wstring_view url,
                       std::wstring_view headers, std::string_view body, std::size_t limit);
 void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit);
+bool directEndpointReachable(std::wstring_view url);
 std::string readFile(const fs::path& path, std::size_t limit);
 void writeFileAtomic(const fs::path& path, std::string_view contents);
 fs::path uniqueChild(const fs::path& directory, std::wstring_view prefix);

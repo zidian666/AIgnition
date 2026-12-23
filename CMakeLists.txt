@@ -25,27 +25,44 @@ if(MINGW)
     endif()
 endif()
 
-add_executable(AiAccessAssistant WIN32
-    src/main.cpp
+add_library(ai_core STATIC
     src/platform.cpp
     src/network.cpp
     src/gateway.cpp
     src/installer.cpp
     src/configuration.cpp
-    src/windows.rc
 )
-set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest")
-target_compile_definitions(AiAccessAssistant PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-target_link_libraries(AiAccessAssistant PRIVATE comctl32 comdlg32 ole32 shell32 version advapi32 uuid
+target_include_directories(ai_core PUBLIC src)
+target_compile_definitions(ai_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_link_libraries(ai_core PUBLIC comdlg32 ole32 shell32 version advapi32 uuid
     winhttp crypt32 bcrypt wintrust nlohmann_json::nlohmann_json)
 
+add_executable(AiAccessAssistant WIN32 src/main.cpp src/windows.rc)
+target_link_libraries(AiAccessAssistant PRIVATE ai_core comctl32)
+set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest")
+
 if(MSVC)
+    target_compile_options(ai_core PRIVATE /utf-8 /W4)
     target_compile_options(AiAccessAssistant PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4>)
     target_link_options(AiAccessAssistant PRIVATE /MANIFEST:NO)
 elseif(MINGW)
+    target_compile_options(ai_core PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(AiAccessAssistant PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
     target_link_options(AiAccessAssistant PRIVATE -municode -static -static-libgcc -static-libstdc++)
     if(DEFINED gcc_endfile AND EXISTS "${CMAKE_CURRENT_BINARY_DIR}/windows-manifest.specs")
         target_link_options(AiAccessAssistant PRIVATE "-specs=${CMAKE_CURRENT_BINARY_DIR}/windows-manifest.specs")
     endif()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(AiAccessTests tests/core.cpp)
+    target_link_libraries(AiAccessTests PRIVATE ai_core)
+    if(MSVC)
+        target_compile_options(AiAccessTests PRIVATE /utf-8 /W4)
+    elseif(MINGW)
+        target_compile_options(AiAccessTests PRIVATE -Wall -Wextra -Wpedantic)
+        target_link_options(AiAccessTests PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME native_configuration COMMAND AiAccessTests)
 endif()
