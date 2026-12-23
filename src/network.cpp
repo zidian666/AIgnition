@@ -1,0 +1,167 @@
+#include "network.hpp"
+
+#include <winhttp.h>
+#include <objbase.h>
+
+#include <array>
+#include <chrono>
+#include <fstream>
+#include <optional>
+
+namespace ai {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct Internet {
+    HINTERNET handle = nullptr;
+    explicit Internet(HINTERNET handle) : handle(handle) {}
+    Internet(const Internet&) = delete;
+    Internet& operator=(const Internet&) = delete;
+    ~Internet() { if (handle) WinHttpCloseHandle(handle); }
+    operator HINTERNET() const { return handle; }
+};
+
+struct Url {
+    std::wstring host;
+    std::wstring path;
+    INTERNET_PORT port;
+};
+
+std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery) {
+    if (address.empty() || address.size() > 4096 ||
+        address.find_first_of(L"\r\n\t \\#") != address.npos) return std::nullopt;
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength =
+        parts.dwUserNameLength = parts.dwPasswordLength = static_cast<DWORD>(-1);
+    if (!WinHttpCrackUrl(address.data(), static_cast<DWORD>(address.size()), 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength ||
+        parts.dwUserNameLength || parts.dwPasswordLength || (!allowQuery && parts.dwExtraInfoLength)) {
+        return std::nullopt;
+    }
+    Url result{std::wstring(parts.lpszHostName, parts.dwHostNameLength), L"/", parts.nPort};
+    if (parts.dwUrlPathLength) result.path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) result.path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    return result;
+}
+
+void checkHttp(BOOL succeeded) {
+    if (succeeded) return;
+    const auto code = GetLastError();
+    if (code == ERROR_WINHTTP_TIMEOUT) throw UserError(L"网络请求超时，请检查连接后重试。");
+    if (code == ERROR_WINHTTP_SECURE_FAILURE) throw UserError(L"HTTPS 证书验证失败。");
+    throw UserError(L"网络请求失败（Windows 错误 " + std::to_wstring(code) + L"）。");
+}
+
+DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring_view headers,
+               std::string_view body, bool download, std::uint64_t limit, const auto& receive) {
+    const auto url = parseUrl(address, download);
+    if (!url) throw UserError(L"服务地址必须是有效的 HTTPS 地址。");
+    const Internet session(WinHttpOpen(L"AI-Access-Assistant/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    checkHttp(session.handle != nullptr);
+    checkHttp(WinHttpSetTimeouts(session, 8000, 10000, 15000, 15000));
+    const Internet connection(WinHttpConnect(session, url->host.c_str(), url->port, 0));
+    checkHttp(connection.handle != nullptr);
+    const std::wstring verb(method);
+    const Internet request(WinHttpOpenRequest(connection, verb.c_str(), url->path.c_str(),
+                                               nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                               WINHTTP_FLAG_SECURE));
+    checkHttp(request.handle != nullptr);
+    DWORD redirects = download ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+                               : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    checkHttp(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
+    DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+    checkHttp(WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)));
+    checkHttp(WinHttpSendRequest(request, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.data(),
+                                static_cast<DWORD>(headers.size()),
+                                body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
+                                static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0));
+    checkHttp(WinHttpReceiveResponse(request, nullptr));
+    DWORD status = 0, length = sizeof(status);
+    checkHttp(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX));
+    if (status < 200 || status >= 300) return status;
+
+    const auto deadline = Clock::now() + (download ? std::chrono::minutes(15) : std::chrono::seconds(25));
+    std::array<char, 64 * 1024> buffer{};
+    std::uint64_t total = 0;
+    for (;;) {
+        DWORD count = 0;
+        checkHttp(WinHttpReadData(request, buffer.data(), static_cast<DWORD>(buffer.size()), &count));
+        if (!count) break;
+        total += count;
+        if (total > limit) throw UserError(L"响应大小超出限制。");
+        if (Clock::now() > deadline) throw UserError(L"接收响应超时。");
+        if (!receive(std::string_view(buffer.data(), count))) break;
+    }
+    return status;
+}
+
+} // namespace
+
+bool validHttpsUrl(std::wstring_view url, bool allowQuery) { return parseUrl(url, allowQuery).has_value(); }
+
+Response httpsRequest(std::wstring_view method, std::wstring_view url, std::wstring_view headers,
+                      std::string_view body, std::size_t limit) {
+    Response result{};
+    result.status = transfer(method, url, headers, body, false, limit, [&](std::string_view chunk) {
+        result.body.append(chunk);
+        return true;
+    });
+    return result;
+}
+
+void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit) {
+    std::ofstream output(file, std::ios::binary | std::ios::trunc);
+    if (!output) throw UserError(L"无法创建安装包下载文件。");
+    const auto status = transfer(L"GET", url, {}, {}, true, limit, [&](std::string_view chunk) {
+        output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        if (!output) throw UserError(L"写入安装包失败，请检查磁盘空间。");
+        return true;
+    });
+    output.close();
+    if (!output) throw UserError(L"保存安装包失败。");
+    if (status != 200) throw UserError(L"下载失败（HTTP " + std::to_wstring(status) + L"）。");
+}
+
+std::string readFile(const fs::path& path, std::size_t limit) {
+    std::error_code error;
+    const auto size = fs::file_size(path, error);
+    if (error || size > limit) throw UserError(L"无法读取文件，或文件超出大小限制。");
+    std::string result(static_cast<std::size_t>(size), '\0');
+    std::ifstream input(path, std::ios::binary);
+    if (!input || !input.read(result.data(), static_cast<std::streamsize>(result.size()))) {
+        throw UserError(L"无法读取文件。");
+    }
+    return result;
+}
+
+fs::path uniqueChild(const fs::path& directory, std::wstring_view prefix) {
+    GUID guid{};
+    wchar_t text[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, text, std::size(text))) {
+        throw UserError(L"无法创建临时文件名。");
+    }
+    return directory / (std::wstring(prefix) + text);
+}
+
+void writeFileAtomic(const fs::path& path, std::string_view contents) {
+    fs::create_directories(path.parent_path());
+    const auto temp = uniqueChild(path.parent_path(), L".ai-access-");
+    try {
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        output.close();
+        if (!output || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw UserError(L"无法保存配置，请检查目录权限或文件是否被占用。");
+        }
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(temp, ignored);
+        throw;
+    }
+}
+
+} // namespace ai

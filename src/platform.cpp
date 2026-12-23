@@ -316,8 +316,9 @@ Installation detectInstallation(Tool tool, const fs::path& preferred) {
 bool supportsImport(const Installation& installation, Tool tool) {
     if (!installation || tool == Tool::CodeBuddy) return false;
     const auto handler = protocolHandler();
-    if (handler.empty() || !equal(handler.lexically_normal().wstring(),
-                                  installation.executable.lexically_normal().wstring())) return false;
+    const bool registered = !handler.empty() && equal(handler.lexically_normal().wstring(),
+                                                       installation.executable.lexically_normal().wstring());
+    if (!registered && !fileExists(installation.path / L"portable.ini")) return false;
     const auto minimum = tool == Tool::Codex ? std::array{4, 0, 10} : std::array{4, 0, 26};
     return versionParts(installation.version) >= minimum;
 }
