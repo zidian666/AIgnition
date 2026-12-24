@@ -19,11 +19,10 @@ namespace {
 
 constexpr wchar_t title[] = L"AI 接入助手";
 constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
+constexpr wchar_t modelWindowClass[] = L"AiAccessAssistant.ModelPicker";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
-constexpr int modelPanelHeight = 170;
-constexpr int modelPanelMinimumHeight = 108;
 constexpr std::wstring_view installPathUnsupported = L"不支持配置安装路径";
 constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr COLORREF background = RGB(255, 255, 255);
@@ -88,8 +87,6 @@ struct ModelChoice {
     bool retryImport = false;
 };
 
-constexpr std::array modelControls{ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels};
-
 std::wstring launchError(DWORD code) {
     wchar_t value[16]{};
     std::swprintf(value, std::size(value), L"0x%08lX", static_cast<unsigned long>(code));
@@ -143,6 +140,7 @@ public:
 
 private:
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM w, LPARAM l);
+    static LRESULT CALLBACK modelDispatch(HWND window, UINT message, WPARAM w, LPARAM l);
     LRESULT message(UINT message, WPARAM w, LPARAM l);
     void createControls();
     void layout();
@@ -163,7 +161,8 @@ private:
     void configure();
     void confirmModels();
     void closeModelPicker();
-    void fitModelPicker();
+    void positionModelPicker();
+    void layoutModelPicker();
     void modelListChanged(const NMLISTVIEW& change);
     void updateModelSummary(bool added = false);
     std::vector<std::string> checkedModels() const;
@@ -195,6 +194,7 @@ private:
 
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
+    HWND modelWindow_ = nullptr;
     std::array<HWND, EndControls - ToolLabel> controls_{};
     HFONT bodyFont_ = nullptr;
     HFONT labelFont_ = nullptr;
@@ -206,7 +206,6 @@ private:
     Installation manager_;
     std::optional<GatewayConfig> config_;
     std::optional<ModelChoice> modelChoice_;
-    std::optional<std::pair<int, int>> modelWindowHeights_;
     std::array<bool, harnessCount> pending_{};
     std::array<bool, harnessCount> verified_{};
     std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
@@ -233,6 +232,34 @@ LRESULT CALLBACK Application::dispatch(HWND window, UINT message, WPARAM w, LPAR
     return self ? self->message(message, w, l) : DefWindowProcW(window, message, w, l);
 }
 
+LRESULT CALLBACK Application::modelDispatch(HWND window, UINT message, WPARAM w, LPARAM l) {
+    auto* self = reinterpret_cast<Application*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        self = static_cast<Application*>(reinterpret_cast<const CREATESTRUCTW*>(l)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (self) {
+        switch (message) {
+        case WM_COMMAND:
+        case WM_NOTIFY:
+        case WM_DRAWITEM:
+        case WM_CTLCOLORSTATIC:
+            return SendMessageW(self->window_, message, w, l);
+        case WM_SIZE:
+            self->layoutModelPicker();
+            return 0;
+        case WM_CLOSE:
+            self->closeModelPicker();
+            self->redraw();
+            SetFocus(self->get(Configure));
+            return 0;
+        default:
+            break;
+        }
+    }
+    return DefWindowProcW(window, message, w, l);
+}
+
 bool Application::create() {
     WNDCLASSEXW cls{};
     cls.cbSize = sizeof(cls);
@@ -244,6 +271,11 @@ bool Application::create() {
                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     cls.lpszClassName = className;
+    if (!RegisterClassExW(&cls)) return false;
+    cls.lpszClassName = modelWindowClass;
+    cls.lpfnWndProc = modelDispatch;
+    cls.style = CS_DROPSHADOW;
+    cls.hIcon = cls.hIconSm = nullptr;
     if (!RegisterClassExW(&cls)) return false;
 
     dpi_ = GetDpiForSystem();
@@ -297,8 +329,14 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     case WM_TIMER:
         onTimer();
         return 0;
+    case WM_MOVE:
+        positionModelPicker();
+        return 0;
     case WM_SIZE:
-        if (w != SIZE_MINIMIZED && get(Launch)) {
+        if (w == SIZE_MINIMIZED) {
+            closeModelPicker();
+            set(Configure, L"配置");
+        } else if (get(Launch)) {
             layout();
             InvalidateRect(window_, nullptr, TRUE);
         }
@@ -361,9 +399,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         const HDC dc = BeginPaint(window_, &paint);
         const HPEN pen = CreatePen(PS_SOLID, px(1), divider);
         const auto oldPen = SelectObject(dc, pen);
-        const int expandedHeight = static_cast<int>(content_.bottom - content_.top) - px(windowHeight);
-        const int launchDivider = modelChoice_ && expandedHeight < px(modelPanelMinimumHeight) ? px(306) : px(310) + expandedHeight;
-        for (const auto y : {px(113), px(205), launchDivider}) {
+        for (const auto y : {px(113), px(205), px(310)}) {
             MoveToEx(dc, content_.left + px(18), content_.top + y, nullptr);
             LineTo(dc, content_.right - px(18), content_.top + y);
         }
@@ -391,9 +427,10 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
 
 void Application::createControls() {
     const auto create = [&](Control id, const wchar_t* type, const wchar_t* caption,
-                            DWORD style = 0, DWORD extended = 0) {
+                            DWORD style = 0, DWORD extended = 0, HWND parent = nullptr) {
         controls_[id - ToolLabel] = CreateWindowExW(
-            extended, type, caption, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style, 0, 0, 0, 0, window_,
+            extended, type, caption, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style, 0, 0, 0, 0,
+            parent ? parent : window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
     };
     const auto label = [&](Control id, const wchar_t* caption) {
@@ -445,16 +482,6 @@ void Application::createControls() {
     button(CopyApi, L"复制API/KEY");
     button(Configure, L"配置");
     path(ApiAddress);
-    create(ModelList, WC_LISTVIEWW, L"模型列表", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER);
-    ListView_SetExtendedListViewStyle(get(ModelList), LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    LVCOLUMNW modelColumn{};
-    modelColumn.mask = LVCF_WIDTH;
-    ListView_InsertColumn(get(ModelList), 0, &modelColumn);
-    label(ModelSummary, L"");
-    label(ModelWarning, L"");
-    button(ConfirmModels, L"确认配置");
-    button(CancelModels, L"取消");
-    for (const auto control : modelControls) show(control, false);
 
     label(LaunchLabel, L"启动");
     status(ConfigurationStatus, L"待配置");
@@ -463,6 +490,20 @@ void Application::createControls() {
     create(Notice, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
     button(Refresh, L"重新检测");
     button(Restore, L"恢复配置");
+
+    modelWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, modelWindowClass, L"选择模型", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
+                                   0, 0, 0, 0, window_, nullptr, instance_, this);
+    if (modelWindow_) {
+        create(ModelList, WC_LISTVIEWW, L"模型列表", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER, 0, modelWindow_);
+        ListView_SetExtendedListViewStyle(get(ModelList), LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW modelColumn{};
+        modelColumn.mask = LVCF_WIDTH;
+        ListView_InsertColumn(get(ModelList), 0, &modelColumn);
+        create(ModelSummary, L"STATIC", L"", SS_CENTERIMAGE | SS_NOPREFIX, 0, modelWindow_);
+        create(ModelWarning, L"STATIC", L"", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 0, modelWindow_);
+        create(ConfirmModels, L"BUTTON", L"确认配置", WS_TABSTOP | BS_OWNERDRAW, 0, modelWindow_);
+        create(CancelModels, L"BUTTON", L"取消", WS_TABSTOP | BS_OWNERDRAW, 0, modelWindow_);
+    }
 }
 
 HFONT Application::font(int size, int weight) const {
@@ -504,11 +545,8 @@ void Application::layout() {
     GetClientRect(window_, &client);
     const int width = std::min(980, MulDiv(client.right, 96, dpi_));
     const int origin = (client.right - px(width)) / 2;
-    const int panel = modelChoice_ ? std::clamp(MulDiv(client.bottom, 96, dpi_) - windowHeight, 0, modelPanelHeight) : 0;
-    const bool compactModels = modelChoice_ && panel < modelPanelMinimumHeight;
-    const int height = windowHeight + panel;
-    const int top = std::max(0L, (client.bottom - px(height)) / 2);
-    content_ = {origin, top, origin + px(width), top + px(height)};
+    const int top = std::max(0L, (client.bottom - px(windowHeight)) / 2);
+    content_ = {origin, top, origin + px(width), top + px(windowHeight)};
 
     constexpr int left = 32, field = 162, actionsInset = 17, gap = 12;
     const int edge = width - 18;
@@ -577,40 +615,17 @@ void Application::layout() {
     place(Configure, right, 269, halfWidth, 32);
     place(ApiAddress, field, 269, fieldWidth, 32);
 
-    if (modelChoice_) {
-        constexpr int listTop = 309, warningWidth = 157, confirmWidth = 104, cancelWidth = 74;
-        const int listSpace = compactModels ? std::clamp(panel + 68, 90, modelPanelHeight) : panel;
-        const int footer = listTop + listSpace - 60;
-        place(ModelList, right, listTop, actionsWidth, footer - listTop);
-        ListView_SetColumnWidth(get(ModelList), 0, LVSCW_AUTOSIZE);
-        RECT modelArea{};
-        GetClientRect(get(ModelList), &modelArea);
-        const int minimumColumn = modelArea.right - px(1);
-        if (ListView_GetColumnWidth(get(ModelList), 0) < minimumColumn) {
-            ListView_SetColumnWidth(get(ModelList), 0, minimumColumn);
-        }
-        place(ModelSummary, right, footer + 3, actionsWidth - warningWidth - gap, 22);
-        place(ModelWarning, edge - warningWidth, footer + 3, warningWidth, 22);
-        place(ConfirmModels, edge - cancelWidth - gap - confirmWidth, footer + 28, confirmWidth, 28);
-        place(CancelModels, edge - cancelWidth, footer + 28, cancelWidth, 28);
-    }
-
-    const int launchY = 332 + panel;
+    constexpr int launchY = 332;
     place(LaunchLabel, left, launchY, 120, 40);
     constexpr int detectWidth = 92;
     place(ConfigurationStatus, field, launchY, fieldWidth - detectWidth - gap, 40);
     place(Refresh, fieldEnd - detectWidth, launchY, detectWidth, 40);
     place(Test, right, launchY, edge - launchWidth - gap - right, 40);
     place(Launch, edge - launchWidth, launchY, launchWidth, 40);
-    for (const auto control : {LaunchLabel, ConfigurationStatus, Refresh, Test, Launch}) show(control, !compactModels);
     const bool showRestore = (GetWindowLongPtrW(get(Restore), GWL_STYLE) & WS_VISIBLE) != 0;
-    if (compactModels) {
-        place(Notice, left, 313, fieldEnd - left, 49);
-        place(Restore, left, 371, smallAction, 25);
-    } else {
-        place(Notice, left, 377 + panel, (showRestore ? fieldEnd : edge) - left, 29);
-        place(Restore, right, 377 + panel, smallAction, 25);
-    }
+    place(Notice, left, 377, (showRestore ? fieldEnd : edge) - left, 29);
+    place(Restore, right, 377, smallAction, 25);
+    positionModelPicker();
 }
 
 LRESULT CALLBACK Application::selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l,
@@ -876,7 +891,6 @@ void Application::redraw() {
     enable(CopyApi, !busy && canUse);
     enable(Configure, !busy && canUse && !config_->availableModels.empty());
     set(Configure, modelChoice_ ? L"收起" : L"配置");
-    for (const auto control : modelControls) show(control, modelChoice_.has_value());
     enable(ModelList, !busy && modelChoice_.has_value());
     enable(CancelModels, !busy && modelChoice_.has_value());
     if (modelChoice_) updateModelSummary();
@@ -1296,37 +1310,54 @@ void Application::finishGatewayConfiguration() {
     synchronizeConfig();
 }
 
-void Application::fitModelPicker() {
-    const auto previous = std::exchange(modelWindowHeights_, std::nullopt);
-    if (IsZoomed(window_)) return;
-    RECT bounds{}, client{};
-    GetWindowRect(window_, &bounds);
-    GetClientRect(window_, &client);
+void Application::positionModelPicker() {
+    if (!modelChoice_ || !modelWindow_ || IsIconic(window_)) return;
+    RECT anchor{};
+    if (!GetWindowRect(get(Configure), &anchor)) return;
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
-    if (!GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-    const auto currentHeight = bounds.bottom - bounds.top;
-    LONG height = currentHeight;
-    if (modelChoice_) {
-        const auto workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
-        const auto frame = currentHeight - client.bottom;
-        const LONG preferred = frame + px(windowHeight + modelPanelHeight);
-        height = std::max(currentHeight, std::min(workHeight, preferred));
-        if (height > currentHeight) modelWindowHeights_.emplace(currentHeight, height);
-    } else if (previous && currentHeight == previous->second) {
-        height = previous->first;
+    if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    const auto& work = monitor.rcWork;
+    const LONG width = std::min<LONG>(px(350), work.right - work.left);
+    const int rows = static_cast<int>(std::clamp<std::size_t>(modelChoice_->available.size(), 3, 7));
+    const LONG height = std::min<LONG>(px(88 + rows * 24), work.bottom - work.top);
+    const LONG gap = px(8);
+    const LONG right = anchor.right + gap;
+    const LONG left = anchor.left - width - gap;
+    LONG x = right;
+    if (right + width > work.right) x = left >= work.left ? left : std::clamp(right, work.left, work.right - width);
+    const LONG y = std::clamp(anchor.top, work.top, work.bottom - height);
+    SetWindowPos(modelWindow_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+void Application::layoutModelPicker() {
+    if (!modelWindow_ || !get(ModelList)) return;
+    RECT client{};
+    GetClientRect(modelWindow_, &client);
+    const int inset = px(12), gap = px(10);
+    const int edge = client.right - inset, width = std::max(0, edge - inset);
+    const int footer = std::max(inset, static_cast<int>(client.bottom) - px(72));
+    const int warningWidth = std::min(px(168), width);
+    const auto placeModel = [&](Control id, int x, int y, int w, int h) {
+        SetWindowPos(get(id), nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    placeModel(ModelList, inset, inset, width, footer - inset);
+    ListView_SetColumnWidth(get(ModelList), 0, LVSCW_AUTOSIZE);
+    RECT listArea{};
+    GetClientRect(get(ModelList), &listArea);
+    if (ListView_GetColumnWidth(get(ModelList), 0) < listArea.right - 1) {
+        ListView_SetColumnWidth(get(ModelList), 0, listArea.right - 1);
     }
-    if (height == currentHeight) return;
-    const auto top = std::clamp(bounds.top, monitor.rcWork.top, std::max(monitor.rcWork.top, monitor.rcWork.bottom - height));
-    SetWindowPos(window_, nullptr, bounds.left, top, bounds.right - bounds.left, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    placeModel(ModelSummary, inset, footer + px(5), std::max(0, width - warningWidth - gap), px(23));
+    placeModel(ModelWarning, edge - warningWidth, footer + px(5), warningWidth, px(23));
+    placeModel(ConfirmModels, edge - px(178), footer + px(32), px(102), px(28));
+    placeModel(CancelModels, edge - px(66), footer + px(32), px(66), px(28));
 }
 
 void Application::closeModelPicker() {
     if (!modelChoice_) return;
     modelChoice_.reset();
-    for (const auto control : modelControls) show(control, false);
-    fitModelPicker();
-    InvalidateRect(window_, nullptr, TRUE);
+    ShowWindow(modelWindow_, SW_HIDE);
 }
 
 std::vector<std::string> Application::checkedModels() const {
@@ -1372,6 +1403,7 @@ void Application::configure() {
         return;
     }
     const auto list = get(ModelList);
+    if (!list) throw UserError(L"无法显示模型列表。");
     ListView_DeleteAllItems(list);
     const auto previous = config_->selectedModels();
     for (const auto& model : config_->availableModels) {
@@ -1386,10 +1418,10 @@ void Application::configure() {
     }
     set(ConfirmModels, L"确认配置");
     modelChoice_ = ModelChoice{selected(), config_->availableModels};
-    fitModelPicker();
     redraw();
-    InvalidateRect(window_, nullptr, TRUE);
+    layoutModelPicker();
     ListView_SetItemState(list, 0, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    ShowWindow(modelWindow_, SW_SHOW);
     SetFocus(list);
 }
 
