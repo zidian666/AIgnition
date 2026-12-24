@@ -67,7 +67,7 @@ Gdiplus::Color paintColor(COLORREF value) {
 
 void roundedBox(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF outline) {
     const auto brush = CreateSolidBrush(fill);
-    const auto pen = CreatePen(PS_SOLID, 1, outline);
+    const auto pen = CreatePen(PS_INSIDEFRAME, std::max(2, radius / 3), outline);
     const auto oldBrush = SelectObject(dc, brush);
     const auto oldPen = SelectObject(dc, pen);
     RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
@@ -571,7 +571,9 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     const bool acquired = id == Acquire && config_ && !config_->expired() &&
         GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
     const bool primary = id == Launch && !disabled;
-    auto fill = pressed && !disabled ? RGB(236, 243, 253) : background;
+    auto fill = background;
+    if (disabled) fill = RGB(248, 249, 251);
+    else if (pressed) fill = RGB(236, 243, 253);
     auto outline = disabled ? RGB(203, 208, 215) : border;
     auto color = disabled ? disabledText : textColor;
     if (primary) {
