@@ -44,6 +44,8 @@ void testGatewayContract() {
     const auto codex = parseGatewayConfig(Tool::Codex, payload("openai_responses", "https://example.invalid/", "gpt-test"));
     require(codex.baseUrl == "https://example.invalid/v1", "Responses base was not normalized");
     require(inferenceUrl(codex) == "https://example.invalid/v1/responses", "Responses path differs");
+    require(gatewayClipboardText(codex) == L"API 地址: https://example.invalid/v1\r\nAPI Key: test-key+test&value=?",
+            "Clipboard text did not preserve the gateway address and Key");
 
     const auto claude = parseGatewayConfig(Tool::Claude,
         payload("anthropic", "https://example.invalid/anthropic/v1/messages", "claude-sonnet-test"));

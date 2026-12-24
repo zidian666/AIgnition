@@ -48,7 +48,7 @@ enum Control : int {
     ToolLabel = 100, ToolSelector, ToolStatus, ToolPath, ChooseToolPath, ViewToolPath, InstallTool, UninstallTool,
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
-    ActivationLabel, ActivationCode, ToggleMask, Acquire, Configure, ApiAddress,
+    ActivationLabel, ActivationCode, ToggleMask, Acquire, CopyApi, Configure, ApiAddress,
     LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, ToolPathNote, EndControls
 };
 
@@ -86,9 +86,8 @@ void paintText(HDC dc, RECT rect, HFONT font, COLORREF color, const wchar_t* tex
     SelectObject(dc, previous);
 }
 
-bool copyPath(HWND owner, const fs::path& path) {
+bool copyText(HWND owner, const std::wstring& text) {
     if (!OpenClipboard(owner)) return false;
-    const auto& text = path.native();
     const auto memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
     bool copied = false;
     if (memory) {
@@ -126,6 +125,7 @@ private:
     void finishClaudeSetup();
     void finishGatewayConfiguration();
     void acquire();
+    void copyApi();
     void configure();
     void test();
     void restore();
@@ -380,6 +380,7 @@ void Application::createControls() {
     SendMessageW(get(ActivationCode), EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入激活码"));
     button(ToggleMask, L"显示激活码");
     button(Acquire, L"获取 API 配置");
+    button(CopyApi, L"复制API/KEY");
     button(Configure, L"配置");
     path(ApiAddress);
 
@@ -495,8 +496,9 @@ void Application::layout() {
     place(ActivationCode, field + 14, 234, fieldWidth - 55, 23);
     place(ToggleMask, fieldEnd - 37, 229, 33, 30);
     place(Acquire, right, 226, halfWidth, 36);
-    place(Configure, secondAction, 226, edge - secondAction, 36);
-    place(ApiAddress, field, 269, edge - field, 24);
+    place(CopyApi, secondAction, 226, edge - secondAction, 36);
+    place(Configure, right, 269, halfWidth, 32);
+    place(ApiAddress, field, 269, fieldWidth, 32);
 
     place(LaunchLabel, left, 332, 120, 40);
     constexpr int detectWidth = 92;
@@ -764,6 +766,7 @@ void Application::redraw() {
                               Refresh}) enable(control, !busy);
     enable(Launch, !busy && static_cast<bool>(installed_));
     enable(Acquire, !busy && hasCode);
+    enable(CopyApi, !busy && canUse);
     enable(Configure, !busy && canUse && (tool == Tool::CodeBuddy || static_cast<bool>(manager_)));
     enable(Test, !busy && canUse && applied_);
     const bool canRestore = tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) :
@@ -809,35 +812,11 @@ void Application::locate(Tool tool) {
 
 void Application::viewPath(Tool tool) {
     const auto& installation = tool == Tool::Switch ? manager_ : installed_;
-    auto path = installation.path;
-    if (!installation && toolInfo(tool).configurablePath) path = destination(tool);
-    const auto details = path.empty() ? std::wstring(L"未检测到安装位置。") : path.wstring();
-    const auto name = std::wstring(toolInfo(tool).name) + (installation ? L" 安装路径" : L" 安装位置");
-    constexpr int chooseProgram = 100, copyProgramPath = 101, openFolder = 102;
-    const TASKDIALOG_BUTTON actions[]{{chooseProgram, L"选择已安装程序"}, {copyProgramPath, L"复制路径"},
-                                      {openFolder, L"打开文件夹"}};
-    TASKDIALOGCONFIG request{};
-    request.cbSize = sizeof(request);
-    request.hwndParent = window_;
-    request.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
-    request.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-    request.pszWindowTitle = L"查看路径";
-    request.pszMainInstruction = name.c_str();
-    request.pszContent = details.c_str();
-    request.cButtons = installation ? static_cast<UINT>(std::size(actions)) : path.empty() ? 1 : 2;
-    request.pButtons = actions;
-    request.nDefaultButton = IDCLOSE;
-    request.cxWidth = 360;
-    int action = 0;
-    if (FAILED(TaskDialogIndirect(&request, &action, nullptr, nullptr))) {
-        notice(L"无法打开路径信息窗口。");
-    } else if (action == chooseProgram) {
+    if (!installation) {
         locate(tool);
-    } else if (action == copyProgramPath) {
-        notice(copyPath(window_, path) ? L"已复制完整路径。" : L"无法复制路径，请稍后重试。");
-    } else if (action == openFolder && !openShell(path.wstring())) {
-        notice(L"无法打开安装目录。");
+        return;
     }
+    if (!openShell(installation.path.wstring())) notice(L"无法打开安装目录。请检查目录是否可访问。");
 }
 
 void Application::selectPath(Tool tool) {
@@ -934,7 +913,7 @@ void Application::onTimer() {
             notice(L"无法完成配置。请检查配置文件权限或格式后重新点击「配置」。");
         }
     }
-    if (config_ && config_->expired() && IsWindowEnabled(get(Test))) redraw();
+    if (config_ && config_->expired() && (IsWindowEnabled(get(CopyApi)) || IsWindowEnabled(get(Test)))) redraw();
 }
 
 void Application::finishJob() {
@@ -1095,6 +1074,16 @@ void Application::acquire() {
     });
 }
 
+void Application::copyApi() {
+    if (!config_ || config_->expired()) {
+        redraw();
+        notice(L"请先获取有效的 API 配置。");
+        return;
+    }
+    notice(copyText(window_, gatewayClipboardText(*config_)) ? L"已复制 API 地址和 Key。" :
+                                                              L"无法写入剪贴板，请稍后重试。");
+}
+
 void Application::finishGatewayConfiguration() {
     if (config_) finalizeGatewayConfiguration(selected(), *config_);
     synchronizeConfig();
@@ -1189,6 +1178,7 @@ void Application::command(Control control, unsigned notification) {
     case UninstallTool: uninstall(selected()); break;
     case UninstallManager: uninstall(Tool::Switch); break;
     case Acquire: acquire(); break;
+    case CopyApi: copyApi(); break;
     case Configure: configure(); break;
     case Test: test(); break;
     case Restore: restore(); break;

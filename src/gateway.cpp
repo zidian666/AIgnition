@@ -192,6 +192,10 @@ std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& direct
     return parseGatewayConfig(tool, json.dump());
 }
 
+std::wstring gatewayClipboardText(const GatewayConfig& config) {
+    return L"API 地址: " + wide(config.baseUrl) + L"\r\nAPI Key: " + wide(config.key);
+}
+
 std::string inferenceUrl(const GatewayConfig& config) {
     if (config.protocol == "anthropic") return config.baseUrl + "/v1/messages";
     if (config.protocol == "openai_responses") return config.baseUrl + "/responses";
