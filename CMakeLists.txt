@@ -16,6 +16,7 @@ FetchContent_MakeAvailable(json)
 if(MINGW)
     string(APPEND CMAKE_RC_FLAGS " --use-temp-file")
     configure_file(src/app.manifest app.manifest COPYONLY)
+    configure_file(src/app.ico app.ico COPYONLY)
     execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -dumpspecs
         OUTPUT_VARIABLE gcc_specs COMMAND_ERROR_IS_FATAL ANY)
     string(REGEX MATCH "\\*endfile:\n[^\n]+" gcc_endfile "${gcc_specs}")
@@ -38,8 +39,9 @@ target_link_libraries(ai_core PUBLIC comdlg32 ole32 shell32 version advapi32 uui
     winhttp crypt32 bcrypt wintrust nlohmann_json::nlohmann_json)
 
 add_executable(AiAccessAssistant WIN32 src/main.cpp src/windows.rc)
-target_link_libraries(AiAccessAssistant PRIVATE ai_core comctl32)
-set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest")
+target_link_libraries(AiAccessAssistant PRIVATE ai_core comctl32 dwmapi gdiplus)
+set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
 
 if(MSVC)
     target_compile_options(ai_core PRIVATE /utf-8 /W4)

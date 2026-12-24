@@ -2,8 +2,11 @@
 #include "installer.hpp"
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <objbase.h>
+#include <gdiplus.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -17,14 +20,20 @@ namespace {
 constexpr wchar_t title[] = L"AI 接入助手";
 constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
-constexpr int windowWidth = 880;
-constexpr int windowHeight = 458;
+constexpr int windowWidth = 860;
+constexpr int windowHeight = 408;
+constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr COLORREF background = RGB(255, 255, 255);
-constexpr COLORREF textColor = RGB(25, 29, 36);
-constexpr COLORREF muted = RGB(87, 94, 104);
-constexpr COLORREF success = RGB(26, 113, 47);
-constexpr COLORREF accent = RGB(0, 96, 204);
-constexpr COLORREF amber = RGB(167, 96, 0);
+constexpr COLORREF textColor = RGB(23, 24, 26);
+constexpr COLORREF muted = RGB(96, 101, 108);
+constexpr COLORREF disabledText = RGB(111, 117, 125);
+constexpr COLORREF border = RGB(173, 179, 187);
+constexpr COLORREF divider = RGB(216, 220, 226);
+constexpr COLORREF accent = RGB(0, 99, 216);
+constexpr COLORREF green = RGB(28, 168, 43);
+constexpr COLORREF amber = RGB(245, 161, 0);
+constexpr COLORREF gray = RGB(155, 163, 174);
+constexpr COLORREF red = RGB(207, 53, 53);
 
 enum class Job { Acquire, Install, Test, Launch };
 
@@ -49,7 +58,31 @@ std::wstring preferenceKey(std::wstring_view prefix, Tool tool) {
 std::wstring versionLabel(const Installation& installation) {
     if (!installation) return L"未检测到";
     if (installation.version.empty()) return L"已安装";
-    return L"已安装 · " + installation.version;
+    return (installation.version.starts_with(L'v') ? L"已安装 · " : L"已安装 · v") + installation.version;
+}
+
+Gdiplus::Color paintColor(COLORREF value) {
+    return {GetRValue(value), GetGValue(value), GetBValue(value)};
+}
+
+void roundedBox(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF outline) {
+    const auto brush = CreateSolidBrush(fill);
+    const auto pen = CreatePen(PS_SOLID, 1, outline);
+    const auto oldBrush = SelectObject(dc, brush);
+    const auto oldPen = SelectObject(dc, pen);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void paintText(HDC dc, RECT rect, HFONT font, COLORREF color, const wchar_t* text, UINT flags) {
+    const auto previous = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, &rect, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(dc, previous);
 }
 
 class Application {
@@ -91,7 +124,11 @@ private:
     fs::path destination(Tool tool) const;
     std::wstring activationCode() const;
     HFONT font(int size, int weight) const;
+    static LRESULT CALLBACK selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR context);
+    void drawSelector(HDC dc) const;
     void drawButton(const DRAWITEMSTRUCT& item) const;
+    void drawStatus(const DRAWITEMSTRUCT& item) const;
+    void drawChoice(const DRAWITEMSTRUCT& item) const;
 
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
@@ -99,6 +136,8 @@ private:
     HFONT bodyFont_ = nullptr;
     HFONT labelFont_ = nullptr;
     HFONT secondaryFont_ = nullptr;
+    RECT activationFrame_{};
+    RECT content_{};
     UINT dpi_ = 96;
     Installation installed_;
     Installation manager_;
@@ -133,24 +172,30 @@ bool Application::create() {
     cls.lpfnWndProc = dispatch;
     cls.hInstance = instance_;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    cls.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    cls.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(101));
+    cls.hIconSm = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                              GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     cls.lpszClassName = className;
     if (!RegisterClassExW(&cls)) return false;
 
-    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     dpi_ = GetDpiForSystem();
-    RECT dimensions{0, 0, px(windowWidth), px(windowHeight)};
-    AdjustWindowRectExForDpi(&dimensions, style, FALSE, 0, dpi_);
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    const auto width = dimensions.right - dimensions.left;
-    const auto height = dimensions.bottom - dimensions.top;
-    window_ = CreateWindowExW(0, className, title, style,
+    RECT dimensions{0, 0, px(windowWidth), px(windowHeight)};
+    AdjustWindowRectExForDpi(&dimensions, windowStyle, FALSE, 0, dpi_);
+    const auto width = std::min(dimensions.right - dimensions.left, workArea.right - workArea.left);
+    const auto height = std::min(dimensions.bottom - dimensions.top, workArea.bottom - workArea.top);
+    window_ = CreateWindowExW(0, className, title, windowStyle,
                               workArea.left + (workArea.right - workArea.left - width) / 2,
                               workArea.top + (workArea.bottom - workArea.top - height) / 2,
                               width, height, nullptr, nullptr, instance_, this);
     if (!window_) return false;
+    const COLORREF titleFill = RGB(246, 247, 249);
+    const auto rounded = DWMWCP_ROUND;
+    DwmSetWindowAttribute(window_, DWMWA_CAPTION_COLOR, &titleFill, sizeof(titleFill));
+    DwmSetWindowAttribute(window_, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
+    DwmSetWindowAttribute(window_, DWMWA_WINDOW_CORNER_PREFERENCE, &rounded, sizeof(rounded));
     ShowWindow(window_, SW_SHOWNORMAL);
     UpdateWindow(window_);
     return true;
@@ -173,6 +218,19 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     case WM_TIMER:
         onTimer();
         return 0;
+    case WM_SIZE:
+        if (w != SIZE_MINIMIZED && get(Launch)) {
+            layout();
+            InvalidateRect(window_, nullptr, TRUE);
+        }
+        return 0;
+    case WM_GETMINMAXINFO: {
+        RECT size{0, 0, px(770), px(windowHeight)};
+        AdjustWindowRectExForDpi(&size, windowStyle, FALSE, 0, dpi_);
+        auto* limits = reinterpret_cast<MINMAXINFO*>(l);
+        limits->ptMinTrackSize = {size.right - size.left, size.bottom - size.top};
+        return 0;
+    }
     case WM_CLOSE:
         if (work_.valid()) {
             notice(L"当前操作正在运行。安装窗口可以用自己的取消按钮关闭。");
@@ -189,36 +247,49 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         InvalidateRect(window_, nullptr, TRUE);
         return 0;
     }
+    case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(w);
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(l));
         auto color = textColor;
         if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice) color = muted;
-        if ((control == ToolStatus && installed_) || (control == ManagerStatus && manager_) ||
-            (control == ImportStatus && supportsImport(manager_, selected()) &&
-             (!managerLaunch_ || *managerLaunch_ == LaunchState::Opened))) color = success;
-        if (control == ConfigurationStatus && applied_) color = verified_[static_cast<unsigned>(selected())] ? success : amber;
         SetTextColor(dc, color);
+        SetBkColor(dc, background);
         SetBkMode(dc, TRANSPARENT);
         return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
     }
-    case WM_DRAWITEM:
-        if (w == Launch) {
-            drawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(l));
+    case WM_MEASUREITEM: {
+        if (w == ToolSelector) {
+            reinterpret_cast<MEASUREITEMSTRUCT*>(l)->itemHeight = px(30);
             return TRUE;
         }
         break;
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        switch (item.CtlType) {
+        case ODT_BUTTON: drawButton(item); return TRUE;
+        case ODT_STATIC: drawStatus(item); return TRUE;
+        case ODT_COMBOBOX: drawChoice(item); return TRUE;
+        default: break;
+        }
+        break;
+    }
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const HDC dc = BeginPaint(window_, &paint);
-        const HPEN pen = CreatePen(PS_SOLID, 1, RGB(218, 223, 230));
+        const HPEN pen = CreatePen(PS_SOLID, px(1), divider);
         const auto oldPen = SelectObject(dc, pen);
-        for (const auto y : {107, 203, 301}) {
-            MoveToEx(dc, px(28), px(y), nullptr);
-            LineTo(dc, px(windowWidth - 28), px(y));
+        for (const auto y : {113, 205, 310}) {
+            MoveToEx(dc, content_.left + px(18), content_.top + px(y), nullptr);
+            LineTo(dc, content_.right - px(18), content_.top + px(y));
         }
         SelectObject(dc, oldPen);
         DeleteObject(pen);
+        if (activationFrame_.right > activationFrame_.left) {
+            roundedBox(dc, activationFrame_, px(5), background,
+                       GetFocus() == get(ActivationCode) ? accent : border);
+        }
         EndPaint(window_, &paint);
         return 0;
     }
@@ -249,17 +320,21 @@ void Application::createControls() {
         create(id, L"STATIC", L"", SS_CENTERIMAGE | SS_NOPREFIX | SS_PATHELLIPSIS);
     };
     const auto button = [&](Control id, const wchar_t* caption) {
-        create(id, L"BUTTON", caption, WS_TABSTOP | BS_PUSHBUTTON);
+        create(id, L"BUTTON", caption, WS_TABSTOP | BS_OWNERDRAW);
+    };
+    const auto status = [&](Control id, const wchar_t* caption = L"") {
+        create(id, L"STATIC", caption, SS_OWNERDRAW);
     };
 
     label(ToolLabel, L"桌面工具");
-    create(ToolSelector, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST);
+    create(ToolSelector, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS);
+    SetWindowSubclass(get(ToolSelector), selectorProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
     for (unsigned value = 0; value < static_cast<unsigned>(Tool::Switch); ++value) {
         SendMessageW(get(ToolSelector), CB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(toolInfo(static_cast<Tool>(value)).name.data()));
     }
     SendMessageW(get(ToolSelector), CB_SETCURSEL, 0, 0);
-    label(ToolStatus, L"");
+    status(ToolStatus);
     path(ToolPath);
     label(ToolPathNote, L"不支持配置安装路径");
     button(ChooseToolPath, L"更改目录");
@@ -268,8 +343,8 @@ void Application::createControls() {
 
     label(ManagerLabel, L"管理工具");
     label(ManagerName, L"CC Switch");
-    label(ManagerStatus, L"");
-    label(ImportStatus, L"");
+    status(ManagerStatus);
+    status(ImportStatus);
     path(ManagerPath);
     button(ChooseManagerPath, L"更改目录");
     button(LocateManager, L"手动定位");
@@ -277,18 +352,18 @@ void Application::createControls() {
     button(OpenManager, L"打开");
 
     label(ActivationLabel, L"激活码");
-    create(ActivationCode, L"EDIT", L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, WS_EX_CLIENTEDGE);
+    create(ActivationCode, L"EDIT", L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
     SendMessageW(get(ActivationCode), EM_SETLIMITTEXT, 2048, 0);
     SendMessageW(get(ActivationCode), EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入激活码"));
-    button(ToggleMask, L"显示");
+    button(ToggleMask, L"显示激活码");
     button(Acquire, L"获取 API 配置");
     button(Configure, L"配置");
     path(ApiAddress);
 
     label(LaunchLabel, L"启动");
-    label(ConfigurationStatus, L"待配置");
+    status(ConfigurationStatus, L"待配置");
     button(Test, L"测试连接");
-    create(Launch, L"BUTTON", L"启动 Codex", WS_TABSTOP | BS_OWNERDRAW);
+    button(Launch, L"启动 Codex");
     create(Notice, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
     button(Refresh, L"刷新检测");
     button(Restore, L"恢复配置");
@@ -302,86 +377,246 @@ HFONT Application::font(int size, int weight) const {
 
 void Application::setFonts() {
     const auto previous = std::array{bodyFont_, labelFont_, secondaryFont_};
-    bodyFont_ = font(16, FW_NORMAL);
-    labelFont_ = font(18, FW_SEMIBOLD);
-    secondaryFont_ = font(13, FW_NORMAL);
+    bodyFont_ = font(17, FW_NORMAL);
+    labelFont_ = font(19, FW_SEMIBOLD);
+    secondaryFont_ = font(15, FW_NORMAL);
     for (int id = ToolLabel; id < EndControls; ++id) {
         const auto control = static_cast<Control>(id);
         auto face = bodyFont_;
-        if (control == ToolLabel || control == ManagerLabel || control == ActivationLabel || control == LaunchLabel) face = labelFont_;
+        if (control == ToolLabel || control == ManagerLabel || control == ManagerName ||
+            control == ActivationLabel || control == LaunchLabel || control == Launch) face = labelFont_;
         if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
-            control == Refresh || control == Restore) face = secondaryFont_;
+            control == Refresh || control == Restore || control == ChooseToolPath || control == LocateTool ||
+            control == ChooseManagerPath || control == LocateManager || control == OpenManager) face = secondaryFont_;
         SendMessageW(get(control), WM_SETFONT, reinterpret_cast<WPARAM>(face), TRUE);
     }
-    SendMessageW(get(ToolSelector), CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(27));
-    SendMessageW(get(ActivationCode), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8), px(8)));
+    SendMessageW(get(ToolSelector), CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(30));
+    SendMessageW(get(ToolSelector), CB_SETITEMHEIGHT, 0, px(30));
+    SendMessageW(get(ActivationCode), EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, px(4)));
     for (const auto value : previous) if (value) DeleteObject(value);
 }
 
 void Application::place(Control control, int x, int y, int width, int height) {
-    SetWindowPos(get(control), nullptr, px(x), px(y), px(width), px(height),
+    SetWindowPos(get(control), nullptr, content_.left + px(x), content_.top + px(y), px(width), px(height),
                  SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
 void Application::layout() {
-    constexpr int left = 32, center = 158, right = 546;
-    place(ToolLabel, left, 27, 110, 34);
-    place(ToolSelector, center, 27, 365, 182);
-    place(ToolStatus, right, 27, 220, 34);
-    place(InstallTool, 770, 27, 78, 34);
-    place(ToolPath, center, 64, 450, 22);
-    place(ToolPathNote, center, 85, 450, 17);
-    place(ChooseToolPath, 622, 66, 98, 28);
-    place(LocateTool, 734, 66, 114, 28);
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = std::min(980, MulDiv(client.right, 96, dpi_));
+    const int origin = (client.right - px(width)) / 2;
+    const int top = std::max(0L, (client.bottom - px(windowHeight)) / 2);
+    content_ = {origin, top, origin + px(width), top + px(windowHeight)};
 
-    place(ManagerLabel, left, 126, 110, 34);
-    place(ManagerName, center, 126, 365, 34);
-    place(ManagerStatus, right, 126, 188, 34);
-    place(ImportStatus, 728, 126, 120, 34);
-    place(ManagerPath, center, 165, 364, 26);
-    place(ChooseManagerPath, 526, 164, 98, 28);
-    place(LocateManager, 635, 164, 101, 28);
-    place(InstallManager, 746, 164, 102, 28);
-    place(OpenManager, 746, 164, 102, 28);
+    constexpr int left = 32, field = 162;
+    const int edge = width - 18;
+    const int fieldWidth = 368 + (width - windowWidth) / 2;
+    const int fieldEnd = field + fieldWidth;
+    const int right = fieldEnd + 23;
+    place(ToolLabel, left, 34, 120, 36);
+    place(ToolSelector, field, 34, fieldWidth, 162);
+    place(ToolStatus, right, 34, edge - right - (installed_ ? 0 : 94), 36);
+    place(InstallTool, edge - 86, 34, 86, 36);
+    place(ToolPath, field, 76, edge - field - 254, 22);
+    place(ToolPathNote, field, 76, fieldWidth, 22);
+    place(ChooseToolPath, edge - 247, 74, 80, 26);
+    place(LocateTool, edge - 162, 74, 80, 26);
+    place(Refresh, edge - 77, 74, 77, 26);
 
-    place(ActivationLabel, left, 223, 110, 34);
-    place(ActivationCode, center, 224, 294, 32);
-    place(ToggleMask, 461, 223, 62, 34);
-    place(Acquire, right, 223, 170, 34);
-    place(Configure, 728, 223, 120, 34);
-    place(ApiAddress, center, 263, 690, 26);
+    place(ManagerLabel, left, 129, 120, 36);
+    place(ManagerName, field, 129, fieldWidth, 36);
+    place(ManagerStatus, right, 129, edge - right - 103, 36);
+    place(ImportStatus, edge - 96, 129, 96, 36);
+    wchar_t caption[1024]{};
+    const HDC dc = GetDC(window_);
+    int pathWidth = fieldWidth - 75;
+    int launchWidth = 164;
+    if (dc) {
+        const auto measure = [&](Control control, HFONT font) {
+            const auto length = GetWindowTextW(get(control), caption, std::size(caption));
+            const auto oldFont = SelectObject(dc, font);
+            SIZE size{};
+            GetTextExtentPoint32W(dc, caption, length, &size);
+            SelectObject(dc, oldFont);
+            return MulDiv(size.cx, 96, dpi_);
+        };
+        pathWidth = std::min(pathWidth, measure(ManagerPath, secondaryFont_) + 3);
+        launchWidth = std::max(launchWidth, measure(Launch, labelFont_) + 26);
+        ReleaseDC(window_, dc);
+    }
+    place(ManagerPath, field, 165, pathWidth, 24);
+    place(LocateManager, field + pathWidth + 12, 164, 80, 26);
+    place(ChooseManagerPath, edge - 167, 164, 76, 26);
+    place(InstallManager, edge - 84, 162, 84, 30);
+    place(OpenManager, edge - 66, 164, 66, 26);
 
-    place(LaunchLabel, left, 325, 110, 40);
-    place(ConfigurationStatus, center, 325, 340, 40);
-    place(Test, 510, 325, 126, 40);
-    place(Launch, 648, 325, 200, 40);
-    place(Notice, left, 395, 585, 53);
-    place(Refresh, 634, 401, 101, 29);
-    place(Restore, 746, 401, 102, 29);
+    place(ActivationLabel, left, 226, 120, 36);
+    activationFrame_ = {origin + px(field), top + px(226), origin + px(fieldEnd), top + px(262)};
+    place(ActivationCode, field + 14, 234, fieldWidth - 55, 23);
+    place(ToggleMask, fieldEnd - 37, 229, 33, 30);
+    place(Acquire, fieldEnd + 17, 226, 126, 36);
+    place(Configure, fieldEnd + 157, 226, 98, 36);
+    place(ApiAddress, field, 269, edge - field, 24);
+
+    place(LaunchLabel, left, 332, 120, 40);
+    place(ConfigurationStatus, field, 332, edge - field - launchWidth - 158, 40);
+    place(Test, edge - launchWidth - 142, 332, 128, 40);
+    place(Launch, edge - launchWidth, 332, launchWidth, 40);
+    place(Notice, left, 377, edge - left - 90, 29);
+    place(Restore, edge - 80, 377, 80, 25);
+}
+
+LRESULT CALLBACK Application::selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l,
+                                                UINT_PTR, DWORD_PTR context) {
+    const auto* app = reinterpret_cast<Application*>(context);
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window, &paint);
+        app->drawSelector(dc);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    if (message == WM_PRINTCLIENT) {
+        app->drawSelector(reinterpret_cast<HDC>(w));
+        return 0;
+    }
+    const auto result = DefSubclassProc(window, message, w, l);
+    if (message == WM_ENABLE || message == WM_SETFOCUS || message == WM_KILLFOCUS || message == CB_SETCURSEL) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
+    return result;
+}
+
+void Application::drawSelector(HDC dc) const {
+    const auto selector = get(ToolSelector);
+    RECT rect{};
+    GetClientRect(selector, &rect);
+    const bool enabled = IsWindowEnabled(selector);
+    const bool expanded = SendMessageW(selector, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    const auto edge = enabled && (expanded || GetFocus() == selector) ? accent : border;
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    roundedBox(dc, rect, px(5), background, edge);
+    RECT content = rect;
+    content.left += px(15);
+    content.right -= px(37);
+    paintText(dc, content, bodyFont_, enabled ? textColor : disabledText,
+              toolInfo(selected()).name.data(), DT_LEFT | DT_END_ELLIPSIS);
+
+    const float x = static_cast<float>(rect.right - px(20));
+    const float y = static_cast<float>((rect.top + rect.bottom) / 2);
+    const float dx = static_cast<float>(px(5)), dy = static_cast<float>(px(3));
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::Pen pen(paintColor(enabled ? textColor : disabledText), 1.6f * dpi_ / 96);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    const auto direction = expanded ? -dy : dy;
+    const Gdiplus::PointF points[]{{x - dx, y - direction}, {x, y + direction}, {x + dx, y - direction}};
+    graphics.DrawLines(&pen, points, std::size(points));
+}
+
+void Application::drawChoice(const DRAWITEMSTRUCT& item) const {
+    if (item.itemID >= static_cast<UINT>(Tool::Switch)) return;
+    const auto fill = CreateSolidBrush(item.itemState & ODS_SELECTED ? RGB(232, 242, 255) : background);
+    FillRect(item.hDC, &item.rcItem, fill);
+    DeleteObject(fill);
+    auto content = item.rcItem;
+    content.left += px(15);
+    paintText(item.hDC, content, bodyFont_, textColor, toolInfo(static_cast<Tool>(item.itemID)).name.data(), DT_LEFT);
+}
+
+void Application::drawStatus(const DRAWITEMSTRUCT& item) const {
+    const auto tool = selected();
+    const auto index = static_cast<unsigned>(tool);
+    COLORREF dot = gray;
+    switch (item.CtlID) {
+    case ToolStatus: if (installed_) dot = green; break;
+    case ManagerStatus: if (manager_) dot = green; break;
+    case ImportStatus:
+        if (tool == Tool::CodeBuddy) dot = green;
+        else if (managerLaunch_ == LaunchState::Failed) dot = red;
+        else if (managerLaunch_ == LaunchState::Requested) dot = amber;
+        else if (supportsImport(manager_, tool)) dot = green;
+        break;
+    case ConfigurationStatus:
+        if (config_ && config_->expired()) dot = red;
+        else if (applied_ && verified_[index]) dot = green;
+        else if (applied_ || pending_[index]) dot = amber;
+        break;
+    default: return;
+    }
+    FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    auto content = item.rcItem;
+    const int diameter = px(12);
+    const auto y = (content.top + content.bottom - diameter) / 2;
+    {
+        Gdiplus::Graphics graphics(item.hDC);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::SolidBrush brush(paintColor(dot));
+        graphics.FillEllipse(&brush, static_cast<int>(content.left), static_cast<int>(y), diameter, diameter);
+    }
+    content.left += px(22);
+    wchar_t caption[160]{};
+    GetWindowTextW(item.hwndItem, caption, std::size(caption));
+    paintText(item.hDC, content, bodyFont_, textColor, caption, DT_LEFT | DT_END_ELLIPSIS);
 }
 
 void Application::drawButton(const DRAWITEMSTRUCT& item) const {
+    const auto id = static_cast<Control>(item.CtlID);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-    const auto fill = disabled ? RGB(238, 240, 244) : item.itemState & ODS_SELECTED ? RGB(0, 74, 156) : accent;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const bool link = id == ChooseToolPath || id == LocateTool || id == ChooseManagerPath ||
+        id == LocateManager || id == OpenManager || id == Refresh || id == Restore;
+    const bool acquired = id == Acquire && config_ && !config_->expired() &&
+        GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
+    const bool primary = id == Launch && !disabled;
+    auto fill = pressed && !disabled ? RGB(236, 243, 253) : background;
+    auto outline = disabled ? RGB(203, 208, 215) : border;
+    auto color = disabled ? disabledText : textColor;
+    if (primary) {
+        fill = pressed ? RGB(0, 80, 171) : accent;
+        outline = fill;
+        color = background;
+    } else if (acquired) {
+        color = RGB(0, 126, 17);
+        outline = color;
+    } else if (link && !disabled) {
+        color = pressed ? RGB(0, 74, 157) : accent;
+    }
     FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    const auto brush = CreateSolidBrush(fill);
-    const auto oldBrush = SelectObject(item.hDC, brush);
-    const auto oldPen = SelectObject(item.hDC, GetStockObject(NULL_PEN));
-    const auto& r = item.rcItem;
-    RoundRect(item.hDC, r.left, r.top, r.right, r.bottom, px(9), px(9));
-    SelectObject(item.hDC, oldPen);
-    SelectObject(item.hDC, oldBrush);
-    DeleteObject(brush);
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, disabled ? muted : background);
-    SelectObject(item.hDC, bodyFont_);
-    wchar_t text[160]{};
-    GetWindowTextW(item.hwndItem, text, std::size(text));
-    RECT content = r;
-    DrawTextW(item.hDC, text, -1, &content, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    if (item.itemState & ODS_FOCUS) {
-        InflateRect(&content, -px(4), -px(4));
-        DrawFocusRect(item.hDC, &content);
+    if (!link && id != ToggleMask) roundedBox(item.hDC, item.rcItem, px(5), fill, outline);
+
+    if (id == ToggleMask) {
+        const auto x = static_cast<float>((item.rcItem.left + item.rcItem.right) / 2);
+        const auto y = static_cast<float>((item.rcItem.top + item.rcItem.bottom) / 2);
+        const auto scale = static_cast<float>(dpi_) / 96;
+        Gdiplus::Graphics graphics(item.hDC);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.TranslateTransform(x, y);
+        graphics.ScaleTransform(scale, scale);
+        Gdiplus::Pen pen(paintColor(disabled ? gray : RGB(72, 76, 81)), 1.45f);
+        Gdiplus::GraphicsPath eye;
+        eye.AddBezier(-9.f, 0.f, -4.f, -8.f, 4.f, -8.f, 9.f, 0.f);
+        eye.AddBezier(9.f, 0.f, 4.f, 8.f, -4.f, 8.f, -9.f, 0.f);
+        eye.CloseFigure();
+        graphics.DrawPath(&pen, &eye);
+        graphics.DrawEllipse(&pen, -2.6f, -2.6f, 5.2f, 5.2f);
+        if (visibleCode_) {
+            Gdiplus::Pen gap(paintColor(background), 3.5f);
+            graphics.DrawLine(&gap, -8.f, -7.f, 8.f, 7.f);
+            graphics.DrawLine(&pen, -8.f, -7.f, 8.f, 7.f);
+        }
+    } else {
+        wchar_t caption[160]{};
+        GetWindowTextW(item.hwndItem, caption, std::size(caption));
+        const auto face = id == Launch ? labelFont_ : link ? secondaryFont_ : bodyFont_;
+        paintText(item.hDC, item.rcItem, face, color, caption, DT_CENTER | DT_END_ELLIPSIS);
+    }
+    if (focused && !(item.itemState & ODS_NOFOCUSRECT)) {
+        auto rect = item.rcItem;
+        InflateRect(&rect, -px(4), -px(4));
+        DrawFocusRect(item.hDC, &rect);
     }
 }
 
@@ -445,6 +680,7 @@ void Application::redraw() {
     if (installed_) toolPath = installed_.path.wstring();
     else if (info.configurablePath) toolPath = destination(tool).wstring();
     set(ToolPath, toolPath);
+    show(ToolPath, info.configurablePath);
     show(ToolPathNote, !info.configurablePath);
     if (installed_ && !info.configurablePath) {
         SetWindowTextW(get(ChooseToolPath), L"查看路径");
@@ -486,8 +722,14 @@ void Application::redraw() {
     enable(Acquire, !busy && hasCode);
     enable(Configure, !busy && canUse && (tool == Tool::CodeBuddy || static_cast<bool>(manager_)));
     enable(Test, !busy && canUse && applied_);
-    enable(Restore, !busy && (tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) : manager_ && (applied_ || pending_[index])));
-    InvalidateRect(get(Launch), nullptr, TRUE);
+    const bool canRestore = tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) :
+                            manager_ && (applied_ || pending_[index]);
+    show(Restore, canRestore);
+    enable(Restore, !busy && canRestore);
+    layout();
+    for (const auto control : {ToolStatus, ManagerStatus, ImportStatus, ConfigurationStatus, Acquire, Launch}) {
+        InvalidateRect(get(control), nullptr, FALSE);
+    }
 }
 
 void Application::notice(const std::wstring& value) { set(Notice, value); }
@@ -616,8 +858,9 @@ void Application::finishJob() {
             set(ActivationCode, L"");
             if (visibleCode_) {
                 visibleCode_ = false;
-                set(ToggleMask, L"显示");
+                set(ToggleMask, L"显示激活码");
                 SendMessageW(get(ActivationCode), EM_SETPASSWORDCHAR, 0x25cf, 0);
+                InvalidateRect(get(ToggleMask), nullptr, FALSE);
             }
             synchronizeConfig();
             notice(L"已获取 API 配置，Key 已加密保存。");
@@ -776,6 +1019,10 @@ void Application::restore() {
 }
 
 void Application::command(Control control, unsigned notification) {
+    if (control == ActivationCode && (notification == EN_SETFOCUS || notification == EN_KILLFOCUS)) {
+        InvalidateRect(window_, &activationFrame_, FALSE);
+    }
+    if (control == ToolSelector) InvalidateRect(get(ToolSelector), nullptr, FALSE);
     if (work_.valid()) return;
     if (control == ToolSelector && notification == CBN_SELCHANGE) {
         notice(L"");
@@ -804,7 +1051,8 @@ void Application::command(Control control, unsigned notification) {
     case ToggleMask:
         visibleCode_ = !visibleCode_;
         SendMessageW(get(ActivationCode), EM_SETPASSWORDCHAR, visibleCode_ ? 0 : 0x25cf, 0);
-        set(ToggleMask, visibleCode_ ? L"隐藏" : L"显示");
+        set(ToggleMask, visibleCode_ ? L"隐藏激活码" : L"显示激活码");
+        InvalidateRect(get(ToggleMask), nullptr, FALSE);
         InvalidateRect(get(ActivationCode), nullptr, TRUE);
         break;
     case Refresh:
@@ -831,10 +1079,17 @@ void Application::command(Control control, unsigned notification) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) return 1;
+    Gdiplus::GdiplusStartupInput graphicsOptions;
+    ULONG_PTR graphics = 0;
+    if (Gdiplus::GdiplusStartup(&graphics, &graphicsOptions, nullptr) != Gdiplus::Ok) {
+        CoUninitialize();
+        return 1;
+    }
     INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&common);
     ai::Application app(instance);
     if (!app.create()) {
+        Gdiplus::GdiplusShutdown(graphics);
         CoUninitialize();
         return 1;
     }
@@ -846,6 +1101,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             DispatchMessageW(&message);
         }
     }
+    Gdiplus::GdiplusShutdown(graphics);
     CoUninitialize();
     return static_cast<int>(message.wParam);
 }
