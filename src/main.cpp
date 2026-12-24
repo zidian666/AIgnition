@@ -496,28 +496,29 @@ void Application::layout() {
     const int smallAction = (actionsWidth - 2 * gap) / 3;
     const int middleAction = right + smallAction + gap;
     const int lastAction = edge - smallAction;
+    constexpr int toolActionsY = 74, managerActionsY = 164, actionHeight = 30;
     const bool configurable = toolInfo(selected()).configurablePath;
 
     place(ToolLabel, left, 34, 120, 36);
     place(ToolSelector, field, 34, fieldWidth, 42 + 30 * harnessCount);
-    place(ToolStatus, right, 34, installed_ ? actionsWidth : lastAction - right - gap, 36);
-    place(InstallTool, lastAction, 34, smallAction, 36);
+    place(ToolStatus, right, 34, actionsWidth, 36);
     place(ToolPath, field, 76, configurable ? fieldWidth : fieldWidth - noteWidth - gap, 22);
     place(ToolPathNote, fieldEnd - noteWidth, 76, noteWidth, 22);
-    place(ViewToolPath, right, 74, smallAction, 30);
-    place(ChooseToolPath, middleAction, 74, smallAction, 30);
-    place(UninstallTool, middleAction, 74, smallAction, 30);
+    place(ViewToolPath, right, toolActionsY, smallAction, actionHeight);
+    place(ChooseToolPath, middleAction, toolActionsY, smallAction, actionHeight);
+    place(UninstallTool, middleAction, toolActionsY, smallAction, actionHeight);
+    place(InstallTool, lastAction, toolActionsY, smallAction, actionHeight);
 
     place(ManagerLabel, left, 129, 120, 36);
     place(ManagerName, field, 129, fieldWidth, 36);
     place(ManagerStatus, right, 129, edge - right - 103, 32);
     place(ImportStatus, edge - 96, 129, 96, 32);
     place(ManagerPath, field, 165, fieldWidth, 24);
-    place(ViewManagerPath, right, 164, smallAction, 30);
-    place(ChooseManagerPath, middleAction, 164, smallAction, 30);
-    place(InstallManager, lastAction, 164, smallAction, 30);
-    place(OpenManager, lastAction, 164, smallAction, 30);
-    place(UninstallManager, middleAction, 164, smallAction, 30);
+    place(ViewManagerPath, right, managerActionsY, smallAction, actionHeight);
+    place(ChooseManagerPath, middleAction, managerActionsY, smallAction, actionHeight);
+    place(InstallManager, lastAction, managerActionsY, smallAction, actionHeight);
+    place(OpenManager, lastAction, managerActionsY, smallAction, actionHeight);
+    place(UninstallManager, middleAction, managerActionsY, smallAction, actionHeight);
 
     place(ActivationLabel, left, 226, 120, 36);
     activationFrame_ = {origin + px(field), top + px(226), origin + px(fieldEnd), top + px(262)};
