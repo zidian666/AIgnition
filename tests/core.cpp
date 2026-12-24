@@ -159,6 +159,52 @@ void testCodeBuddyRestore(const fs::path& folder) {
     require(load() == applied, "A conflicted restore changed the file");
 }
 
+void testClaudeDeployment(const fs::path& folder) {
+    const auto local = folder / L"ClaudeAppData";
+    const auto standard = local / L"Claude" / L"claude_desktop_config.json";
+    const auto thirdParty = local / L"Claude-3p" / L"claude_desktop_config.json";
+    const auto profile = thirdParty.parent_path() / L"configLibrary" / L"_meta.json";
+    const std::string original = R"({"deploymentMode":"1p","preferences":{"language":"zh-CN"}})";
+    const std::string activeProfile = R"({"appliedId":"existing-profile"})";
+    writeFileAtomic(standard, original);
+    writeFileAtomic(profile, activeProfile);
+    const auto read = [](const fs::path& path) { return readFile(path, 4096); };
+
+    const auto lock = CreateFileW(standard.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(lock != INVALID_HANDLE_VALUE, "Could not lock the Claude settings fixture");
+    bool blocked = false;
+    try {
+        prepareClaudeDeployment(local);
+    } catch (const UserError&) {
+        blocked = true;
+    } catch (...) {
+        CloseHandle(lock);
+        throw;
+    }
+    CloseHandle(lock);
+    require(blocked && !fs::exists(thirdParty) && read(standard) == original,
+            "A failed Claude settings write left a partial mode change");
+
+    prepareClaudeDeployment(local);
+    auto expected = Json::parse(original);
+    expected["deploymentMode"] = "3p";
+    require(Json::parse(read(standard)) == expected, "Claude setup discarded existing settings");
+    require(Json::parse(read(thirdParty)) == Json{{"deploymentMode", "3p"}},
+            "Claude setup did not create the 3P mode file");
+    require(read(profile) == activeProfile, "Claude setup changed the selected gateway profile");
+
+    const std::string alreadySet = R"({"deploymentMode":"3p","other":42})";
+    writeFileAtomic(thirdParty, alreadySet);
+    prepareClaudeDeployment(local);
+    require(read(thirdParty) == alreadySet, "Claude setup rewrote a file already set to 3P");
+
+    writeFileAtomic(standard, "[]");
+    rejects([&] { prepareClaudeDeployment(local); }, "Claude setup accepted a malformed configuration");
+    require(read(standard) == "[]" && read(thirdParty) == alreadySet,
+            "Claude setup changed files after finding invalid settings");
+}
+
 } // namespace
 
 int main() {
@@ -168,7 +214,8 @@ int main() {
         testVault(folder.path);
         testDesktopConfigurationDetection(folder.path);
         testCodeBuddyRestore(folder.path);
-        std::cout << "Activation contract, DPAPI, desktop detection, and CodeBuddy merge/restore passed\n";
+        testClaudeDeployment(folder.path);
+        std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {
         std::cerr << utf8(error.message()) << '\n';

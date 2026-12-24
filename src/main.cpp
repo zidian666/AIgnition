@@ -16,6 +16,7 @@ namespace {
 
 constexpr wchar_t title[] = L"AI 接入助手";
 constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
+constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr int windowWidth = 880;
 constexpr int windowHeight = 458;
 constexpr COLORREF background = RGB(255, 255, 255);
@@ -69,6 +70,7 @@ private:
     void selectPath(Tool tool);
     void launch(Tool tool, const Installation& installation, std::wstring guidance = {});
     void install(Tool tool);
+    void finishClaudeSetup();
     void acquire();
     void configure();
     void test();
@@ -158,6 +160,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_CREATE:
         dpi_ = GetDpiForWindow(window_);
+        storePending_[static_cast<unsigned>(Tool::Claude)] = readPreference(claudeSetupPending) == L"1";
         createControls();
         setFonts();
         layout();
@@ -583,10 +586,14 @@ void Application::onTimer() {
     }
     const auto tool = selected();
     const auto index = static_cast<unsigned>(tool);
-    if (storePending_[index] && (installed_ || detectInstallation(tool, preferred(tool)))) {
-        storePending_[index] = false;
-        refresh();
-        notice(L"已检测到桌面应用安装完成。");
+    for (const auto installing : {Tool::Claude, Tool::Codex}) {
+        auto& pending = storePending_[static_cast<unsigned>(installing)];
+        if (!pending) continue;
+        if (!(installing == tool && installed_) && !detectInstallation(installing, preferred(installing))) continue;
+        pending = false;
+        if (installing == tool) refresh();
+        if (installing == Tool::Claude) finishClaudeSetup();
+        else if (installing == tool) notice(L"已检测到桌面应用安装完成。");
     }
     if (config_ && pending_[index]) {
         synchronizeConfig();
@@ -618,18 +625,22 @@ void Application::finishJob() {
         case Job::Install:
             if (result.install && result.install->external) {
                 storePending_[static_cast<unsigned>(jobTool_)] = true;
+                if (jobTool_ == Tool::Claude) writePreference(claudeSetupPending, L"1");
                 notice(result.install->guidance);
                 break;
             }
             if (result.install && result.install->installation && !result.install->installation.executable.empty()) {
                 if (!writePreference(preferenceKey(L"Location.", jobTool_), result.install->installation.executable.wstring())) {
-                    notice(L"已安装，无法记住安装位置。");
+                    refresh();
+                    if (jobTool_ == Tool::Claude) finishClaudeSetup();
+                    else notice(L"已安装，无法记住安装位置。");
                     break;
                 }
             }
             refresh();
             if (jobTool_ == Tool::Switch ? static_cast<bool>(manager_) : static_cast<bool>(installed_)) {
-                notice(L"安装完成，已检测到桌面应用。");
+                if (jobTool_ == Tool::Claude) finishClaudeSetup();
+                else notice(L"安装完成，已检测到桌面应用。");
             } else {
                 notice(L"安装程序已退出，尚未检测到应用。可以刷新检测或手动定位。");
             }
@@ -661,6 +672,20 @@ void Application::finishJob() {
         notice(L"操作失败，请检查网络、文件权限或配置格式后重试。");
     }
     redraw();
+}
+
+void Application::finishClaudeSetup() {
+    try {
+        prepareClaudeDeployment(localAppData());
+        writePreference(claudeSetupPending, L"");
+        notice(L"Claude Desktop 已安装，已写入第三方推理模式。请获取并应用网关配置。");
+    } catch (const UserError& error) {
+        writePreference(claudeSetupPending, L"1");
+        notice(L"Claude Desktop 已安装，3P 设置写入失败。" + error.message());
+    } catch (const std::exception&) {
+        writePreference(claudeSetupPending, L"1");
+        notice(L"Claude Desktop 已安装，3P 设置写入失败。请检查配置文件的权限后刷新检测。");
+    }
 }
 
 void Application::install(Tool tool) {
@@ -782,7 +807,15 @@ void Application::command(Control control, unsigned notification) {
         set(ToggleMask, visibleCode_ ? L"隐藏" : L"显示");
         InvalidateRect(get(ActivationCode), nullptr, TRUE);
         break;
-    case Refresh: notice(L"检测已刷新。"); refresh(); break;
+    case Refresh:
+        refresh();
+        if (selected() == Tool::Claude && installed_ && readPreference(claudeSetupPending) == L"1") {
+            storePending_[static_cast<unsigned>(Tool::Claude)] = false;
+            finishClaudeSetup();
+        } else {
+            notice(L"检测已刷新。");
+        }
+        break;
     default: break;
         }
     } catch (const UserError& error) {

@@ -12,10 +12,14 @@ namespace {
 using Json = nlohmann::json;
 constexpr auto configLimit = 4 * 1024 * 1024;
 
-Json readJson(const fs::path& path) {
-    auto data = Json::parse(readFile(path, configLimit), nullptr, false);
+Json parseObject(std::string_view contents) {
+    auto data = Json::parse(contents, nullptr, false);
     if (!data.is_object()) throw UserError(L"现有配置格式有误，请先修复应用的配置文件。");
     return data;
+}
+
+Json readJson(const fs::path& path) {
+    return parseObject(readFile(path, configLimit));
 }
 
 std::string_view trim(std::string_view value) {
@@ -264,6 +268,44 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
         return false;
     }
     return false;
+}
+
+void prepareClaudeDeployment(const fs::path& local) {
+    if (local.empty()) throw UserError(L"无法定位当前用户的本地配置目录。");
+    struct Edit {
+        fs::path path;
+        std::optional<std::string> before;
+        std::string after;
+    };
+    const auto prepare = [&](const wchar_t* directory) -> std::optional<Edit> {
+        Edit edit{local / directory / L"claude_desktop_config.json", {}, {}};
+        if (fs::exists(edit.path)) edit.before = readFile(edit.path, configLimit);
+        auto config = edit.before ? parseObject(*edit.before) : Json::object();
+        if (config.contains("deploymentMode") && config.at("deploymentMode") == "3p") return {};
+        config["deploymentMode"] = "3p";
+        edit.after = config.dump(2) + "\n";
+        return edit;
+    };
+
+    // Claude and CC Switch keep the mode in both local settings files.
+    const auto thirdParty = prepare(L"Claude-3p");
+    const auto standard = prepare(L"Claude");
+    if (thirdParty) writeFileAtomic(thirdParty->path, thirdParty->after);
+    try {
+        if (standard) writeFileAtomic(standard->path, standard->after);
+    } catch (...) {
+        if (thirdParty) {
+            try {
+                if (readFile(thirdParty->path, configLimit) == thirdParty->after) {
+                    if (thirdParty->before) writeFileAtomic(thirdParty->path, *thirdParty->before);
+                    else fs::remove(thirdParty->path);
+                }
+            } catch (...) {
+                // Keep the original error so the user can retry the setup.
+            }
+        }
+        throw;
+    }
 }
 
 fs::path codeBuddyModels() { return userHome() / L".codebuddy" / L"models.json"; }
