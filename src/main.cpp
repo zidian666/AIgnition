@@ -120,6 +120,11 @@ void roundedBox(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF outline) 
     DeleteObject(brush);
 }
 
+HRGN roundedRegion(const RECT& bounds, int radius) {
+    // GDI trims the last row and column of a rounded region.
+    return CreateRoundRectRgn(bounds.left, bounds.top, bounds.right + 1, bounds.bottom + 1, 2 * radius, 2 * radius);
+}
+
 void paintText(HDC dc, RECT rect, HFONT font, COLORREF color, const wchar_t* text, UINT flags) {
     const auto previous = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
@@ -265,8 +270,7 @@ LRESULT CALLBACK Application::modelDispatch(HWND window, UINT message, WPARAM w,
             RECT client{};
             GetClientRect(window, &client);
             if (client.right > 0 && client.bottom > 0) {
-                const int diameter = 2 * self->px(modelCornerRadius);
-                const auto shape = CreateRoundRectRgn(0, 0, client.right, client.bottom, diameter, diameter);
+                const auto shape = roundedRegion(client, self->px(modelCornerRadius));
                 if (shape && !SetWindowRgn(window, shape, TRUE)) DeleteObject(shape);
             }
             self->layoutModelPicker();
@@ -1354,21 +1358,21 @@ int Application::modelFooterTop(int height) const {
 
 void Application::drawModelPicker(HDC dc, const RECT& frame) const {
     const int radius = px(modelCornerRadius);
-    const int stroke = std::max(2, radius / 3);
-    const int diameter = 2 * std::max(1, radius - stroke);
+    const int stroke = std::max(1, px(1));
+    const int innerRadius = std::max(1, radius - stroke);
     const int dividerY = modelFooterTop(frame.bottom);
     roundedBox(dc, frame, radius, modelBorder, modelBorder);
 
     // The rounded interiors leave a divider that joins the outer border at both ends.
     const auto fill = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     const auto paintInterior = [&](int top, int bottom) {
-        if (const auto area = CreateRoundRectRgn(stroke, top, frame.right - stroke, bottom, diameter, diameter)) {
+        if (const auto area = roundedRegion({stroke, top, frame.right - stroke, bottom}, innerRadius)) {
             FillRgn(dc, area, fill);
             DeleteObject(area);
         }
     };
     paintInterior(stroke, dividerY);
-    paintInterior(dividerY + std::max(1, px(1)), frame.bottom - stroke);
+    paintInterior(dividerY + stroke, frame.bottom - stroke);
     blendModelCorner(dc, frame);
 }
 
@@ -1380,8 +1384,8 @@ void Application::blendModelCorner(HDC dc, const RECT& frame) const {
     MapWindowPoints(HWND_DESKTOP, modelWindow_, reinterpret_cast<POINT*>(&buttonBounds), 2);
     if (!IntersectRect(&overlap, &frame, &buttonBounds) || !IntersectRect(&overlap, &overlap, &clip)) return;
 
-    const int modelDiameter = 2 * px(modelCornerRadius), buttonDiameter = 2 * px(buttonCornerRadius);
-    const auto modelShape = CreateRoundRectRgn(0, 0, frame.right, frame.bottom, modelDiameter, modelDiameter);
+    const int buttonDiameter = 2 * px(buttonCornerRadius);
+    const auto modelShape = roundedRegion(frame, px(modelCornerRadius));
     const auto buttonShape = CreateRoundRectRgn(buttonBounds.left, buttonBounds.top, buttonBounds.right, buttonBounds.bottom,
                                                buttonDiameter, buttonDiameter);
     const auto buffer = CreateCompatibleDC(dc);
