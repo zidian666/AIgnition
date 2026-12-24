@@ -1,18 +1,4 @@
 #include <windows.h>
-#include <commctrl.h>
-#pragma code_page(65001)
 
 1 RT_MANIFEST "app.manifest"
 101 ICON "app.ico"
-
-110 DIALOGEX 0, 0, 330, 226
-STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
-EXSTYLE WS_EX_DLGMODALFRAME
-CAPTION "选择模型"
-FONT 9, "Microsoft YaHei UI"
-BEGIN
-    CONTROL "", 111, "SysListView32", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER, 12, 12, 306, 164
-    LTEXT "", 112, 12, 182, 305, 17
-    DEFPUSHBUTTON "确认配置", IDOK, 194, 201, 60, 14
-    PUSHBUTTON "取消", IDCANCEL, 258, 201, 60, 14
-END

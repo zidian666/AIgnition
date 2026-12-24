@@ -22,6 +22,8 @@ constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
+constexpr int modelPanelHeight = 170;
+constexpr int modelPanelMinimumHeight = 108;
 constexpr std::wstring_view installPathUnsupported = L"不支持配置安装路径";
 constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr COLORREF background = RGB(255, 255, 255);
@@ -61,7 +63,8 @@ enum Control : int {
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
     ActivationLabel, ActivationCode, ToggleMask, Acquire, CopyApi, Configure, ApiAddress,
-    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, ToolPathNote, EndControls
+    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, ToolPathNote,
+    ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls
 };
 
 std::wstring preferenceKey(std::wstring_view prefix, Tool tool) {
@@ -82,73 +85,10 @@ bool sameInstallation(const Installation& left, const Installation& right) {
 struct ModelChoice {
     Tool tool;
     std::vector<std::string> available;
-    std::vector<std::string> selected;
-    bool ready = false;
+    bool retryImport = false;
 };
 
-INT_PTR CALLBACK modelChoiceDialog(HWND window, UINT message, WPARAM w, LPARAM l) {
-    constexpr int modelList = 111, selectionSummary = 112;
-    if (message == WM_INITDIALOG) {
-        auto& choice = *reinterpret_cast<ModelChoice*>(l);
-        SetWindowLongPtrW(window, DWLP_USER, l);
-        const auto title = L"选择 " + std::wstring(toolInfo(choice.tool).name) + L" 模型";
-        SetWindowTextW(window, title.c_str());
-        const auto list = GetDlgItem(window, modelList);
-        ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-        RECT bounds{};
-        GetClientRect(list, &bounds);
-        LVCOLUMNW column{};
-        column.mask = LVCF_WIDTH;
-        column.cx = bounds.right - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window));
-        ListView_InsertColumn(list, 0, &column);
-        for (const auto& model : choice.available) {
-            auto name = wide(model);
-            LVITEMW item{};
-            item.mask = LVIF_TEXT;
-            item.iItem = ListView_GetItemCount(list);
-            item.pszText = name.data();
-            const auto inserted = ListView_InsertItem(list, &item);
-            if (inserted < 0) {
-                EndDialog(window, IDCANCEL);
-                return TRUE;
-            }
-            if (std::find(choice.selected.begin(), choice.selected.end(), model) != choice.selected.end()) {
-                ListView_SetCheckState(list, inserted, TRUE);
-            }
-        }
-        choice.ready = true;
-    }
-    auto* choice = reinterpret_cast<ModelChoice*>(GetWindowLongPtrW(window, DWLP_USER));
-    if (!choice || !choice->ready) return FALSE;
-    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
-        EndDialog(window, IDCANCEL);
-        return TRUE;
-    }
-    bool added = false;
-    if (message == WM_NOTIFY) {
-        const auto* notification = reinterpret_cast<const NMHDR*>(l);
-        if (notification->idFrom != modelList || notification->code != LVN_ITEMCHANGED) return FALSE;
-        const auto* change = reinterpret_cast<const NMLISTVIEW*>(l);
-        if (((change->uOldState ^ change->uNewState) & LVIS_STATEIMAGEMASK) == 0) return FALSE;
-        added = (change->uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
-    } else if (message != WM_INITDIALOG && !(message == WM_COMMAND && LOWORD(w) == IDOK)) {
-        return FALSE;
-    }
-    const auto list = GetDlgItem(window, modelList);
-    choice->selected.clear();
-    for (int index = 0; index < ListView_GetItemCount(list); ++index) {
-        if (ListView_GetCheckState(list, index)) choice->selected.push_back(choice->available[index]);
-    }
-    const auto count = choice->selected.size();
-    const auto summary = L"已选 " + std::to_wstring(count) + L" 个模型 · 列表中首个选中的模型为默认";
-    SetDlgItemTextW(window, selectionSummary, summary.c_str());
-    EnableWindow(GetDlgItem(window, IDOK), count != 0);
-    if (added && count > 4 && (choice->tool == Tool::Claude || choice->tool == Tool::ClaudeCode)) {
-        MessageBoxW(window, L"建议最多配置4个模型", L"选择模型", MB_OK | MB_ICONINFORMATION);
-    }
-    if (message == WM_COMMAND && count != 0) EndDialog(window, IDOK);
-    return TRUE;
-}
+constexpr std::array modelControls{ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels};
 
 std::wstring launchError(DWORD code) {
     wchar_t value[16]{};
@@ -221,6 +161,12 @@ private:
     void acquire();
     void copyApi();
     void configure();
+    void confirmModels();
+    void closeModelPicker();
+    void fitModelPicker();
+    void modelListChanged(const NMLISTVIEW& change);
+    void updateModelSummary(bool added = false);
+    std::vector<std::string> checkedModels() const;
     void test();
     void restore();
     void synchronizeConfig();
@@ -259,6 +205,8 @@ private:
     Installation installed_;
     Installation manager_;
     std::optional<GatewayConfig> config_;
+    std::optional<ModelChoice> modelChoice_;
+    std::optional<std::pair<int, int>> modelWindowHeights_;
     std::array<bool, harnessCount> pending_{};
     std::array<bool, harnessCount> verified_{};
     std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
@@ -332,8 +280,20 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         refresh();
         return 0;
     case WM_COMMAND:
+        if (LOWORD(w) == IDCANCEL && !l && modelChoice_ && !work_.valid()) {
+            command(CancelModels, BN_CLICKED);
+            return 0;
+        }
         command(static_cast<Control>(LOWORD(w)), HIWORD(w));
         return 0;
+    case WM_NOTIFY: {
+        const auto* notification = reinterpret_cast<const NMHDR*>(l);
+        if (notification->idFrom == ModelList && notification->code == LVN_ITEMCHANGED) {
+            modelListChanged(*reinterpret_cast<const NMLISTVIEW*>(l));
+            return 0;
+        }
+        break;
+    }
     case WM_TIMER:
         onTimer();
         return 0;
@@ -371,7 +331,9 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         const auto dc = reinterpret_cast<HDC>(w);
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(l));
         auto color = textColor;
-        if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice) color = muted;
+        if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
+            control == ModelSummary) color = muted;
+        if (control == ModelWarning) color = RGB(151, 86, 0);
         SetTextColor(dc, color);
         SetBkColor(dc, background);
         SetBkMode(dc, TRANSPARENT);
@@ -399,9 +361,11 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         const HDC dc = BeginPaint(window_, &paint);
         const HPEN pen = CreatePen(PS_SOLID, px(1), divider);
         const auto oldPen = SelectObject(dc, pen);
-        for (const auto y : {113, 205, 310}) {
-            MoveToEx(dc, content_.left + px(18), content_.top + px(y), nullptr);
-            LineTo(dc, content_.right - px(18), content_.top + px(y));
+        const int expandedHeight = static_cast<int>(content_.bottom - content_.top) - px(windowHeight);
+        const int launchDivider = modelChoice_ && expandedHeight < px(modelPanelMinimumHeight) ? px(306) : px(310) + expandedHeight;
+        for (const auto y : {px(113), px(205), launchDivider}) {
+            MoveToEx(dc, content_.left + px(18), content_.top + y, nullptr);
+            LineTo(dc, content_.right - px(18), content_.top + y);
         }
         SelectObject(dc, oldPen);
         DeleteObject(pen);
@@ -481,6 +445,16 @@ void Application::createControls() {
     button(CopyApi, L"复制API/KEY");
     button(Configure, L"配置");
     path(ApiAddress);
+    create(ModelList, WC_LISTVIEWW, L"模型列表", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER);
+    ListView_SetExtendedListViewStyle(get(ModelList), LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW modelColumn{};
+    modelColumn.mask = LVCF_WIDTH;
+    ListView_InsertColumn(get(ModelList), 0, &modelColumn);
+    label(ModelSummary, L"");
+    label(ModelWarning, L"");
+    button(ConfirmModels, L"确认配置");
+    button(CancelModels, L"取消");
+    for (const auto control : modelControls) show(control, false);
 
     label(LaunchLabel, L"启动");
     status(ConfigurationStatus, L"待配置");
@@ -510,7 +484,8 @@ void Application::setFonts() {
         if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
             control == Restore || control == ChooseToolPath || control == ViewToolPath ||
             control == ChooseManagerPath || control == ViewManagerPath || control == OpenManager ||
-            control == UninstallTool || control == UninstallManager) face = secondaryFont_;
+            control == UninstallTool || control == UninstallManager || control == ModelSummary || control == ModelWarning ||
+            control == ModelList || control == ConfirmModels || control == CancelModels) face = secondaryFont_;
         SendMessageW(get(control), WM_SETFONT, reinterpret_cast<WPARAM>(face), TRUE);
     }
     SendMessageW(get(ToolSelector), CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(30));
@@ -529,8 +504,11 @@ void Application::layout() {
     GetClientRect(window_, &client);
     const int width = std::min(980, MulDiv(client.right, 96, dpi_));
     const int origin = (client.right - px(width)) / 2;
-    const int top = std::max(0L, (client.bottom - px(windowHeight)) / 2);
-    content_ = {origin, top, origin + px(width), top + px(windowHeight)};
+    const int panel = modelChoice_ ? std::clamp(MulDiv(client.bottom, 96, dpi_) - windowHeight, 0, modelPanelHeight) : 0;
+    const bool compactModels = modelChoice_ && panel < modelPanelMinimumHeight;
+    const int height = windowHeight + panel;
+    const int top = std::max(0L, (client.bottom - px(height)) / 2);
+    content_ = {origin, top, origin + px(width), top + px(height)};
 
     constexpr int left = 32, field = 162, actionsInset = 17, gap = 12;
     const int edge = width - 18;
@@ -599,15 +577,40 @@ void Application::layout() {
     place(Configure, right, 269, halfWidth, 32);
     place(ApiAddress, field, 269, fieldWidth, 32);
 
-    place(LaunchLabel, left, 332, 120, 40);
+    if (modelChoice_) {
+        constexpr int listTop = 309, warningWidth = 157, confirmWidth = 104, cancelWidth = 74;
+        const int listSpace = compactModels ? std::clamp(panel + 68, 90, modelPanelHeight) : panel;
+        const int footer = listTop + listSpace - 60;
+        place(ModelList, right, listTop, actionsWidth, footer - listTop);
+        ListView_SetColumnWidth(get(ModelList), 0, LVSCW_AUTOSIZE);
+        RECT modelArea{};
+        GetClientRect(get(ModelList), &modelArea);
+        const int minimumColumn = modelArea.right - px(1);
+        if (ListView_GetColumnWidth(get(ModelList), 0) < minimumColumn) {
+            ListView_SetColumnWidth(get(ModelList), 0, minimumColumn);
+        }
+        place(ModelSummary, right, footer + 3, actionsWidth - warningWidth - gap, 22);
+        place(ModelWarning, edge - warningWidth, footer + 3, warningWidth, 22);
+        place(ConfirmModels, edge - cancelWidth - gap - confirmWidth, footer + 28, confirmWidth, 28);
+        place(CancelModels, edge - cancelWidth, footer + 28, cancelWidth, 28);
+    }
+
+    const int launchY = 332 + panel;
+    place(LaunchLabel, left, launchY, 120, 40);
     constexpr int detectWidth = 92;
-    place(ConfigurationStatus, field, 332, fieldWidth - detectWidth - gap, 40);
-    place(Refresh, fieldEnd - detectWidth, 332, detectWidth, 40);
-    place(Test, right, 332, edge - launchWidth - gap - right, 40);
-    place(Launch, edge - launchWidth, 332, launchWidth, 40);
+    place(ConfigurationStatus, field, launchY, fieldWidth - detectWidth - gap, 40);
+    place(Refresh, fieldEnd - detectWidth, launchY, detectWidth, 40);
+    place(Test, right, launchY, edge - launchWidth - gap - right, 40);
+    place(Launch, edge - launchWidth, launchY, launchWidth, 40);
+    for (const auto control : {LaunchLabel, ConfigurationStatus, Refresh, Test, Launch}) show(control, !compactModels);
     const bool showRestore = (GetWindowLongPtrW(get(Restore), GWL_STYLE) & WS_VISIBLE) != 0;
-    place(Notice, left, 377, (showRestore ? fieldEnd : edge) - left, 29);
-    place(Restore, right, 377, smallAction, 25);
+    if (compactModels) {
+        place(Notice, left, 313, fieldEnd - left, 49);
+        place(Restore, left, 371, smallAction, 25);
+    } else {
+        place(Notice, left, 377 + panel, (showRestore ? fieldEnd : edge) - left, 29);
+        place(Restore, right, 377 + panel, smallAction, 25);
+    }
 }
 
 LRESULT CALLBACK Application::selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l,
@@ -711,7 +714,7 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
     const bool removesProgram = id == UninstallTool || id == UninstallManager;
     const bool secondary = removesProgram || id == ChooseToolPath || id == ViewToolPath || id == ChooseManagerPath ||
-        id == ViewManagerPath || id == OpenManager || id == Restore;
+        id == ViewManagerPath || id == OpenManager || id == Restore || id == CancelModels;
     const bool acquired = id == Acquire && config_ && !config_->expired() &&
         GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
     const bool primary = id == Launch && !disabled;
@@ -823,6 +826,9 @@ void Application::redraw() {
     const bool busy = work_.valid();
     const bool canImport = supportsImport(manager_, tool);
     const bool canUse = config_ && !config_->expired();
+    if (modelChoice_ && (!canUse || modelChoice_->tool != tool || modelChoice_->available != config_->availableModels)) {
+        closeModelPicker();
+    }
     set(ToolLabel, tool == Tool::ClaudeCode ? L"命令行工具" : L"桌面工具");
     set(ToolStatus, versionLabel(installed_));
     std::wstring toolPath;
@@ -869,6 +875,11 @@ void Application::redraw() {
     enable(Acquire, !busy && hasCode);
     enable(CopyApi, !busy && canUse);
     enable(Configure, !busy && canUse && !config_->availableModels.empty());
+    set(Configure, modelChoice_ ? L"收起" : L"配置");
+    for (const auto control : modelControls) show(control, modelChoice_.has_value());
+    enable(ModelList, !busy && modelChoice_.has_value());
+    enable(CancelModels, !busy && modelChoice_.has_value());
+    if (modelChoice_) updateModelSummary();
     enable(Test, !busy && canUse && applied_);
     const bool canRestore = tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) :
                             manager_ && (applied_ || pending_[index]);
@@ -1055,6 +1066,7 @@ void Application::finishJob() {
         const auto result = work_.get();
         switch (job_) {
         case Job::Acquire:
+            closeModelPicker();
             config_ = result.configuration;
             verified_[static_cast<unsigned>(jobTool_)] = false;
             pending_[static_cast<unsigned>(jobTool_)] = false;
@@ -1284,7 +1296,73 @@ void Application::finishGatewayConfiguration() {
     synchronizeConfig();
 }
 
+void Application::fitModelPicker() {
+    const auto previous = std::exchange(modelWindowHeights_, std::nullopt);
+    if (IsZoomed(window_)) return;
+    RECT bounds{}, client{};
+    GetWindowRect(window_, &bounds);
+    GetClientRect(window_, &client);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    const auto currentHeight = bounds.bottom - bounds.top;
+    LONG height = currentHeight;
+    if (modelChoice_) {
+        const auto workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
+        const auto frame = currentHeight - client.bottom;
+        const LONG preferred = frame + px(windowHeight + modelPanelHeight);
+        height = std::max(currentHeight, std::min(workHeight, preferred));
+        if (height > currentHeight) modelWindowHeights_.emplace(currentHeight, height);
+    } else if (previous && currentHeight == previous->second) {
+        height = previous->first;
+    }
+    if (height == currentHeight) return;
+    const auto top = std::clamp(bounds.top, monitor.rcWork.top, std::max(monitor.rcWork.top, monitor.rcWork.bottom - height));
+    SetWindowPos(window_, nullptr, bounds.left, top, bounds.right - bounds.left, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Application::closeModelPicker() {
+    if (!modelChoice_) return;
+    modelChoice_.reset();
+    for (const auto control : modelControls) show(control, false);
+    fitModelPicker();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+std::vector<std::string> Application::checkedModels() const {
+    std::vector<std::string> selectedModels;
+    if (!modelChoice_) return selectedModels;
+    const auto list = get(ModelList);
+    for (std::size_t index = 0; index < modelChoice_->available.size(); ++index) {
+        if (ListView_GetCheckState(list, static_cast<int>(index))) selectedModels.push_back(modelChoice_->available[index]);
+    }
+    return selectedModels;
+}
+
+void Application::updateModelSummary(bool added) {
+    const auto count = checkedModels().size();
+    set(ModelSummary, L"已选 " + std::to_wstring(count) + L" 个模型");
+    enable(ConfirmModels, count != 0 && !work_.valid());
+    const bool showWarning = count > 4 && (modelChoice_->tool == Tool::Claude || modelChoice_->tool == Tool::ClaudeCode);
+    set(ModelWarning, showWarning ? L"建议最多配置4个模型" : L"");
+    if (added && showWarning) NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, get(ModelWarning), OBJID_CLIENT, CHILDID_SELF);
+}
+
+void Application::modelListChanged(const NMLISTVIEW& change) {
+    if (!modelChoice_ || change.iItem < 0 || ((change.uOldState ^ change.uNewState) & LVIS_STATEIMAGEMASK) == 0) return;
+    if (std::exchange(modelChoice_->retryImport, false)) {
+        set(ConfirmModels, L"确认配置");
+        notice(L"");
+    }
+    updateModelSummary((change.uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2));
+}
+
 void Application::configure() {
+    if (modelChoice_) {
+        closeModelPicker();
+        redraw();
+        return;
+    }
     if (!config_ || config_->expired()) {
         notice(L"请先获取有效的 API 配置。");
         return;
@@ -1293,22 +1371,44 @@ void Application::configure() {
         notice(L"当前 API 没有返回可用于该工具的模型。");
         return;
     }
-    const auto tool = selected();
+    const auto list = get(ModelList);
+    ListView_DeleteAllItems(list);
     const auto previous = config_->selectedModels();
-    ModelChoice choice{tool, config_->availableModels, {previous.begin(), previous.end()}};
-    const auto answer = DialogBoxParamW(instance_, MAKEINTRESOURCEW(110), window_, modelChoiceDialog,
-                                        reinterpret_cast<LPARAM>(&choice));
-    if (answer == -1) throw UserError(L"无法打开模型列表。");
-    if (answer != IDOK) return;
-    if (!config_ || config_->expired() || config_->availableModels != choice.available) {
+    for (const auto& model : config_->availableModels) {
+        auto name = wide(model);
+        LVITEMW entry{};
+        entry.mask = LVIF_TEXT;
+        entry.iItem = ListView_GetItemCount(list);
+        entry.pszText = name.data();
+        const auto row = ListView_InsertItem(list, &entry);
+        if (row < 0) throw UserError(L"无法显示模型列表。");
+        if (std::find(previous.begin(), previous.end(), model) != previous.end()) ListView_SetCheckState(list, row, TRUE);
+    }
+    set(ConfirmModels, L"确认配置");
+    modelChoice_ = ModelChoice{selected(), config_->availableModels};
+    fitModelPicker();
+    redraw();
+    InvalidateRect(window_, nullptr, TRUE);
+    ListView_SetItemState(list, 0, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    SetFocus(list);
+}
+
+void Application::confirmModels() {
+    if (!modelChoice_) return;
+    const auto tool = selected();
+    if (!config_ || config_->expired() || modelChoice_->tool != tool || config_->availableModels != modelChoice_->available) {
+        closeModelPicker();
+        redraw();
         notice(L"API 配置已更新，请重新选择模型。");
         return;
     }
-    const bool choiceChanged = config_->chosenModels != choice.selected;
+    auto chosen = checkedModels();
+    if (chosen.empty()) return;
+    const bool choiceChanged = config_->chosenModels != chosen;
     if (choiceChanged) {
         auto updated = *config_;
-        updated.model = choice.selected.front();
-        updated.chosenModels = std::move(choice.selected);
+        updated.model = chosen.front();
+        updated.chosenModels = std::move(chosen);
         saveConfiguration(tool, updated, appDataDirectory());
         config_ = std::move(updated);
         verified_[static_cast<unsigned>(tool)] = false;
@@ -1324,18 +1424,27 @@ void Application::configure() {
         notice(L"请安装支持当前工具的 CC Switch，或在「查看路径」中选择已安装程序。");
     } else {
         const auto index = static_cast<unsigned>(tool);
-        if (pending_[index] && MessageBoxW(window_, L"上一条导入还在等待确认。重新发起可能创建重复供应商。继续吗？",
-                                           title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+        if (pending_[index] && !modelChoice_->retryImport) {
+            modelChoice_->retryImport = true;
+            set(ConfirmModels, L"继续导入");
+            notice(L"上一条导入仍待确认。继续导入可能创建重复供应商。");
+            redraw();
+            return;
+        }
         const bool preserveLogin = tool == Tool::Codex && codexImportNeedsLoginProtection();
         launchGuidance_ = preserveLogin ? L"请先导入供应商，再到 CC Switch 设置开启「保留官方登录」，然后切换。" :
                                           L"请在 CC Switch 中确认导入并启用配置。";
+        const auto link = importLink(tool, *config_, !preserveLogin);
+        closeModelPicker();
         startJob(Job::Import, tool, L"正在打开 CC Switch 导入窗口…",
-                 [manager = manager_, tool, link = importLink(tool, *config_, !preserveLogin)] {
+                 [manager = manager_, tool, link] {
                      return WorkResult{{}, {}, launchImport(manager, tool, link)};
                  });
         return;
     }
+    closeModelPicker();
     redraw();
+    SetFocus(get(Configure));
 }
 
 void Application::test() {
@@ -1375,6 +1484,7 @@ void Application::command(Control control, unsigned notification) {
     if (control == ToolSelector) InvalidateRect(get(ToolSelector), nullptr, FALSE);
     if (work_.valid()) return;
     if (control == ToolSelector && notification == CBN_SELCHANGE) {
+        closeModelPicker();
         notice(L"");
         refresh();
         return;
@@ -1399,6 +1509,12 @@ void Application::command(Control control, unsigned notification) {
     case Acquire: acquire(); break;
     case CopyApi: copyApi(); break;
     case Configure: configure(); break;
+    case ConfirmModels: confirmModels(); break;
+    case CancelModels:
+        closeModelPicker();
+        redraw();
+        SetFocus(get(Configure));
+        break;
     case Test: test(); break;
     case Restore: restore(); break;
     case ToggleMask:
