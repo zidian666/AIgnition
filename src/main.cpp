@@ -30,13 +30,14 @@ constexpr COLORREF textColor = RGB(23, 24, 26);
 constexpr COLORREF muted = RGB(96, 101, 108);
 constexpr COLORREF disabledText = RGB(111, 117, 125);
 constexpr COLORREF border = RGB(173, 179, 187);
-constexpr COLORREF modelBorder = RGB(38, 111, 120);
+constexpr COLORREF modelBorder = RGB(129, 184, 190);
 constexpr COLORREF divider = RGB(216, 220, 226);
 constexpr COLORREF accent = RGB(0, 99, 216);
 constexpr COLORREF green = RGB(28, 168, 43);
 constexpr COLORREF amber = RGB(245, 161, 0);
 constexpr COLORREF gray = RGB(155, 163, 174);
 constexpr COLORREF red = RGB(207, 53, 53);
+constexpr int modelCornerRadius = 12;
 constexpr int modelInset = 12;
 constexpr int modelButtonGap = 10;
 constexpr int confirmModelWidth = 102;
@@ -255,21 +256,24 @@ LRESULT CALLBACK Application::modelDispatch(HWND window, UINT message, WPARAM w,
         case WM_DRAWITEM:
         case WM_CTLCOLORSTATIC:
             return SendMessageW(self->window_, message, w, l);
-        case WM_SIZE:
+        case WM_SIZE: {
+            RECT client{};
+            GetClientRect(window, &client);
+            if (client.right > 0 && client.bottom > 0) {
+                const int diameter = 2 * self->px(modelCornerRadius);
+                const auto shape = CreateRoundRectRgn(0, 0, client.right, client.bottom, diameter, diameter);
+                if (shape && !SetWindowRgn(window, shape, TRUE)) DeleteObject(shape);
+            }
             self->layoutModelPicker();
             return 0;
+        }
         case WM_PAINT:
         case WM_PRINTCLIENT: {
             PAINTSTRUCT paint{};
             const auto dc = message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(w);
             RECT frame{};
             GetClientRect(window, &frame);
-            const auto brush = CreateSolidBrush(modelBorder);
-            for (int pixel = 0; pixel < self->px(2); ++pixel) {
-                FrameRect(dc, &frame, brush);
-                InflateRect(&frame, -1, -1);
-            }
-            DeleteObject(brush);
+            roundedBox(dc, frame, self->px(modelCornerRadius), background, modelBorder);
             if (message == WM_PAINT) EndPaint(window, &paint);
             return 0;
         }
