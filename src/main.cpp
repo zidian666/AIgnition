@@ -513,7 +513,8 @@ void Application::layout() {
     place(Refresh, fieldEnd - detectWidth, 332, detectWidth, 40);
     place(Test, right, 332, edge - launchWidth - gap - right, 40);
     place(Launch, edge - launchWidth, 332, launchWidth, 40);
-    place(Notice, left, 377, fieldEnd - left, 29);
+    const bool showRestore = (GetWindowLongPtrW(get(Restore), GWL_STYLE) & WS_VISIBLE) != 0;
+    place(Notice, left, 377, (showRestore ? fieldEnd : edge) - left, 29);
     place(Restore, right, 377, smallAction, 25);
 }
 
@@ -892,7 +893,9 @@ void Application::onTimer() {
                 switch (stage) {
                 case InstallStage::Downloading: notice(L"正在下载官方安装包…"); break;
                 case InstallStage::Checking: notice(L"正在校验官方安装包…"); break;
-                case InstallStage::Unpacking: notice(L"正在解压 CC Switch 便携版…"); break;
+                case InstallStage::Unpacking:
+                    notice(jobTool_ == Tool::ClaudeCode ? L"正在解压 Claude Code 安装包…" : L"正在解压 CC Switch 便携版…");
+                    break;
                 case InstallStage::Running: notice(L"安装包已下载。请在官方安装向导中完成安装。"); break;
                 }
             }
