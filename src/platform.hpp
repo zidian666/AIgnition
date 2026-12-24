@@ -32,6 +32,13 @@ struct Installation {
     explicit operator bool() const { return !executable.empty() || !appId.empty(); }
 };
 
+enum class LaunchState { Failed, Requested, Opened };
+
+struct LaunchResult {
+    LaunchState state;
+    DWORD code = 0;
+};
+
 const ToolInfo& toolInfo(Tool tool);
 fs::path localAppData();
 fs::path userHome();
@@ -45,7 +52,7 @@ bool supportsImport(const Installation& installation, Tool tool);
 fs::path chooseExecutable(HWND owner, Tool tool);
 fs::path chooseDirectory(HWND owner, const fs::path& current);
 bool openShell(const std::wstring& target);
-bool launchApplication(const Installation& installation);
+LaunchResult launchApplication(const Installation& installation, bool openCodex = false);
 std::wstring readPreference(std::wstring_view key);
 bool writePreference(std::wstring_view key, const std::wstring& value);
 std::wstring environment(std::wstring_view name);

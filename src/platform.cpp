@@ -7,6 +7,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cwchar>
 #include <vector>
 
@@ -282,6 +283,7 @@ Installation detectInstallation(Tool tool, const fs::path& preferred) {
         if (auto result = fromPackage(L"OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0")) return result;
     }
     if (tool == Tool::Claude) {
+        if (auto result = fromPackage(L"AnthropicPBC.Claude_fnn82j28hfe8t")) return result;
         if (auto result = fromPackage(L"Claude_pzs8sxrjxfjjc")) return result;
     }
     if (tool == Tool::Switch) {
@@ -378,20 +380,95 @@ bool openShell(const std::wstring& target) {
     return ShellExecuteExW(&request) != FALSE;
 }
 
-bool launchApplication(const Installation& installation) {
+namespace {
+
+struct WindowSearch {
+    const Installation& installation;
+    DWORD processId;
+    bool found = false;
+};
+
+BOOL CALLBACK findApplicationWindow(HWND window, LPARAM data) {
+    auto& search = *reinterpret_cast<WindowSearch*>(data);
+    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) || !GetWindowTextLengthW(window)) return TRUE;
+    wchar_t windowClass[64]{};
+    if (!GetClassNameW(window, windowClass, std::size(windowClass)) ||
+        std::wstring_view(windowClass) == L"#32770") return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid) return TRUE;
+    if (pid == search.processId) {
+        search.found = true;
+        return FALSE;
+    }
+
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return TRUE;
+    wchar_t path[32768]{};
+    DWORD length = std::size(path);
+    const bool found = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!found) return TRUE;
+    const auto image = std::wstring_view(path, length);
+    const auto& app = search.installation;
+    if (!app.executable.empty()) {
+        search.found = equal(image, app.executable.native());
+    } else {
+        const auto& folder = app.path.native();
+        search.found = !folder.empty() && image.size() > folder.size() &&
+                       image[folder.size()] == L'\\' && equal(image.substr(0, folder.size()), folder);
+    }
+    return !search.found;
+}
+
+LaunchResult observeLaunch(const Installation& installation, HANDLE process, DWORD pid) {
+    const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    do {
+        WindowSearch search{installation, pid};
+        EnumWindows(findApplicationWindow, reinterpret_cast<LPARAM>(&search));
+        if (search.found) return {LaunchState::Opened};
+        if (process && WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(process, &code) && code) return {LaunchState::Failed, code};
+        }
+        Sleep(150);
+    } while (std::chrono::steady_clock::now() < timeout);
+    return {LaunchState::Requested};
+}
+
+} // namespace
+
+LaunchResult launchApplication(const Installation& installation, bool openCodex) {
+    if (!installation) return {LaunchState::Failed, ERROR_FILE_NOT_FOUND};
+    if (openCodex && openShell(L"codex://new")) return observeLaunch(installation, nullptr, 0);
     if (installation.appId.empty()) {
-        if (!fileExists(installation.executable)) return false;
-        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", installation.executable.c_str(),
-                                                        nullptr, installation.path.c_str(), SW_SHOWNORMAL)) > 32;
+        if (!fileExists(installation.executable)) return {LaunchState::Failed, ERROR_FILE_NOT_FOUND};
+        SHELLEXECUTEINFOW request{};
+        request.cbSize = sizeof(request);
+        request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        request.lpVerb = L"open";
+        request.lpFile = installation.executable.c_str();
+        request.lpDirectory = installation.path.c_str();
+        request.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&request)) return {LaunchState::Failed, GetLastError()};
+        const auto result = observeLaunch(installation, request.hProcess,
+                                          request.hProcess ? GetProcessId(request.hProcess) : 0);
+        if (request.hProcess) CloseHandle(request.hProcess);
+        return result;
     }
     IApplicationActivationManager* manager = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&manager)))) return false;
+    const auto created = CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_INPROC_SERVER,
+                                          IID_PPV_ARGS(&manager));
+    if (FAILED(created)) return {LaunchState::Failed, static_cast<DWORD>(created)};
     CoAllowSetForegroundWindow(manager, nullptr);
-    DWORD process = 0;
-    const auto status = manager->ActivateApplication(installation.appId.c_str(), nullptr, AO_NONE, &process);
+    DWORD pid = 0;
+    const auto status = manager->ActivateApplication(installation.appId.c_str(), nullptr, AO_NONE, &pid);
     manager->Release();
-    return SUCCEEDED(status) && process != 0;
+    if (FAILED(status)) return {LaunchState::Failed, static_cast<DWORD>(status)};
+    const auto process = pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    const auto result = observeLaunch(installation, process, pid);
+    if (process) CloseHandle(process);
+    return result;
 }
 
 std::wstring readPreference(std::wstring_view key) {

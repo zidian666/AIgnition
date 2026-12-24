@@ -4,13 +4,16 @@
 
 namespace ai {
 
+enum class InstallStage { Downloading, Checking, Unpacking, Running };
+
 struct InstallResult {
     bool external = false;
     Installation installation;
     std::wstring guidance;
 };
 
-InstallResult installDesktopTool(Tool tool, const fs::path& destination);
+InstallResult installDesktopTool(Tool tool, const fs::path& destination,
+                                 const std::function<void(InstallStage)>& report);
 bool launchImport(const Installation& manager, Tool tool, const std::wstring& link);
 
 } // namespace ai

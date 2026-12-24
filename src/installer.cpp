@@ -154,7 +154,8 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination) {
 
 } // namespace
 
-InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
+InstallResult installDesktopTool(Tool tool, const fs::path& destination,
+                                 const std::function<void(InstallStage)>& report) {
     if (tool == Tool::Codex) {
         if (!directEndpointReachable(codexStorePage)) {
             throw DownloadError(L"普通网络不能下载。Microsoft Store 的 ChatGPT 页面无法直连。");
@@ -171,7 +172,9 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
     if (tool == Tool::Switch) {
         const auto zip = work.path / L"CC-Switch.zip";
         downloadFile(ccSwitchUrl, zip, 128 * MiB);
+        report(InstallStage::Checking);
         verifySha256(zip, ccSwitchHash);
+        report(InstallStage::Unpacking);
         unpackSwitch(zip, destination);
         auto installation = detectExecutable(tool, destination / L"cc-switch.exe");
         if (installation && installation.version.empty()) installation.version = L"4.0.60";
@@ -191,10 +194,12 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
             }
             throw;
         }
+        report(InstallStage::Checking);
         if (!signedBy(installer, L"Anthropic, PBC")) throw UserError(L"无法验证 Claude 安装程序的发布者。");
         break;
     case Tool::DeepSeek:
         downloadFile(L"https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe", installer, 900 * MiB);
+        report(InstallStage::Checking);
         if (!signedBy(installer, L"Hangzhou DeepSeek Artificial Intelligence Co., Ltd.")) {
             throw UserError(L"无法验证 DeepSeek 安装程序的发布者。");
         }
@@ -202,12 +207,14 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination) {
         break;
     case Tool::CodeBuddy:
         downloadFile(codeBuddyUrl, installer, 480 * MiB);
+        report(InstallStage::Checking);
         verifySha256(installer, codeBuddyHash);
         parameters = L"/DIR=\"" + destination.wstring() + L"\"";
         break;
     default:
         throw UserError(L"未找到当前应用的安装方式。");
     }
+    report(InstallStage::Running);
     const auto exitCode = runAndWait(installer, parameters, true);
     auto installation = detectInstallation(tool, destination);
     if (exitCode != 0 && !installation) {

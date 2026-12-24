@@ -5,7 +5,9 @@
 #include <objbase.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cwchar>
 #include <future>
 #include <utility>
 
@@ -23,11 +25,12 @@ constexpr COLORREF success = RGB(26, 113, 47);
 constexpr COLORREF accent = RGB(0, 96, 204);
 constexpr COLORREF amber = RGB(167, 96, 0);
 
-enum class Job { Acquire, Install, Test };
+enum class Job { Acquire, Install, Test, Launch };
 
 struct WorkResult {
     std::optional<GatewayConfig> configuration;
     std::optional<InstallResult> install;
+    std::optional<LaunchResult> launch{};
 };
 
 enum Control : int {
@@ -64,7 +67,7 @@ private:
     void command(Control control, unsigned notification);
     void locate(Tool tool);
     void selectPath(Tool tool);
-    void launch(Tool tool, const Installation& installation);
+    void launch(Tool tool, const Installation& installation, std::wstring guidance = {});
     void install(Tool tool);
     void acquire();
     void configure();
@@ -100,10 +103,14 @@ private:
     std::optional<GatewayConfig> config_;
     std::array<bool, 4> pending_{};
     std::array<bool, 4> verified_{};
+    std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
     std::future<WorkResult> work_;
+    InstallStage shownInstallStage_ = InstallStage::Downloading;
+    std::wstring launchGuidance_;
+    std::optional<LaunchState> managerLaunch_;
     Job job_ = Job::Acquire;
     Tool jobTool_ = Tool::Codex;
-    std::optional<Tool> externalInstall_;
+    std::array<bool, 4> storePending_{};
     bool applied_ = false;
     bool visibleCode_ = false;
 };
@@ -185,7 +192,8 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         auto color = textColor;
         if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice) color = muted;
         if ((control == ToolStatus && installed_) || (control == ManagerStatus && manager_) ||
-            (control == ImportStatus && supportsImport(manager_, selected()))) color = success;
+            (control == ImportStatus && supportsImport(manager_, selected()) &&
+             (!managerLaunch_ || *managerLaunch_ == LaunchState::Opened))) color = success;
         if (control == ConfigurationStatus && applied_) color = verified_[static_cast<unsigned>(selected())] ? success : amber;
         SetTextColor(dc, color);
         SetBkMode(dc, TRANSPARENT);
@@ -341,9 +349,9 @@ void Application::layout() {
     place(ApiAddress, center, 263, 690, 26);
 
     place(LaunchLabel, left, 325, 110, 40);
-    place(ConfigurationStatus, center, 325, 365, 40);
-    place(Test, right, 325, 126, 40);
-    place(Launch, 686, 325, 162, 40);
+    place(ConfigurationStatus, center, 325, 340, 40);
+    place(Test, 510, 325, 126, 40);
+    place(Launch, 648, 325, 200, 40);
     place(Notice, left, 395, 585, 53);
     place(Refresh, 634, 401, 101, 29);
     place(Restore, 746, 401, 102, 29);
@@ -406,7 +414,9 @@ fs::path Application::destination(Tool tool) const {
 
 void Application::refresh() {
     installed_ = detectInstallation(selected(), preferred(selected()));
-    manager_ = detectInstallation(Tool::Switch, preferred(Tool::Switch));
+    auto manager = detectInstallation(Tool::Switch, preferred(Tool::Switch));
+    if (manager.executable != manager_.executable || manager.version != manager_.version) managerLaunch_.reset();
+    manager_ = std::move(manager);
     try {
         config_ = loadConfiguration(selected(), appDataDirectory());
     } catch (const UserError& error) {
@@ -440,11 +450,14 @@ void Application::redraw() {
     }
     show(ChooseToolPath, (!installed_ && info.configurablePath) || (installed_ && !info.configurablePath));
     show(InstallTool, !installed_);
-    set(InstallTool, externalInstall_ == tool && tool == Tool::Codex ? L"打开商店" : L"安装");
+    set(InstallTool, storePending_[index] ? L"打开商店" : L"安装");
     show(LocateTool, true);
 
     set(ManagerStatus, versionLabel(manager_));
-    set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" : canImport ? L"可导入" : L"未就绪");
+    set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" :
+        managerLaunch_ == LaunchState::Failed ? L"启动失败" :
+        managerLaunch_ == LaunchState::Requested ? L"待启动验证" :
+        canImport ? L"可导入" : L"未就绪");
     set(ManagerPath, manager_ ? manager_.path.wstring() : destination(Tool::Switch).wstring());
     show(ChooseManagerPath, !manager_);
     show(InstallManager, !manager_);
@@ -476,13 +489,10 @@ void Application::redraw() {
 
 void Application::notice(const std::wstring& value) { set(Notice, value); }
 
-void Application::launch(Tool tool, const Installation& installation) {
-    if (!installation ||
-        ((tool != Tool::Codex || !openShell(L"codex://new")) && !launchApplication(installation))) {
-        notice(L"启动失败，请刷新检测或手动定位应用。");
-        return;
-    }
-    notice(L"已打开 " + std::wstring(toolInfo(tool).name));
+void Application::launch(Tool tool, const Installation& installation, std::wstring guidance) {
+    launchGuidance_ = std::move(guidance);
+    startJob(Job::Launch, tool, L"正在启动 " + std::wstring(toolInfo(tool).name) + L"…",
+             [tool, installation] { return WorkResult{{}, {}, launchApplication(installation, tool == Tool::Codex)}; });
 }
 
 void Application::locate(Tool tool) {
@@ -555,17 +565,30 @@ void Application::startJob(Job job, Tool tool, const std::wstring& status, std::
 
 void Application::onTimer() {
     if (work_.valid()) {
-        if (work_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) finishJob();
+        if (work_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            finishJob();
+        } else if (job_ == Job::Install) {
+            const auto stage = installStage_.load();
+            if (stage != shownInstallStage_) {
+                shownInstallStage_ = stage;
+                switch (stage) {
+                case InstallStage::Downloading: notice(L"正在下载官方安装包…"); break;
+                case InstallStage::Checking: notice(L"正在校验官方安装包…"); break;
+                case InstallStage::Unpacking: notice(L"正在解压 CC Switch 便携版…"); break;
+                case InstallStage::Running: notice(L"安装包已下载。请在官方安装向导中完成安装。"); break;
+                }
+            }
+        }
         return;
     }
-    if (externalInstall_) {
-        if (detectInstallation(*externalInstall_, preferred(*externalInstall_))) {
-            externalInstall_.reset();
-            refresh();
-            notice(L"已检测到桌面应用安装完成。");
-        }
+    const auto tool = selected();
+    const auto index = static_cast<unsigned>(tool);
+    if (storePending_[index] && (installed_ || detectInstallation(tool, preferred(tool)))) {
+        storePending_[index] = false;
+        refresh();
+        notice(L"已检测到桌面应用安装完成。");
     }
-    if (config_ && pending_[static_cast<unsigned>(selected())]) {
+    if (config_ && pending_[index]) {
         synchronizeConfig();
         if (applied_) {
             redraw();
@@ -594,7 +617,7 @@ void Application::finishJob() {
             break;
         case Job::Install:
             if (result.install && result.install->external) {
-                externalInstall_ = jobTool_;
+                storePending_[static_cast<unsigned>(jobTool_)] = true;
                 notice(result.install->guidance);
                 break;
             }
@@ -616,6 +639,21 @@ void Application::finishJob() {
             verified_[static_cast<unsigned>(jobTool_)] = applied_;
             notice(applied_ ? L"API 地址、协议和模型已通过连接测试。" : L"网关已响应，本地配置有变动，请重新配置。");
             break;
+        case Job::Launch: {
+            const auto outcome = *result.launch;
+            if (jobTool_ == Tool::Switch) managerLaunch_ = outcome.state;
+            if (outcome.state == LaunchState::Failed) {
+                wchar_t message[96]{};
+                std::swprintf(message, std::size(message), L"启动失败（Windows 错误 0x%08lX）。",
+                              static_cast<unsigned long>(outcome.code));
+                notice(message);
+            } else if (outcome.state == LaunchState::Requested) {
+                notice(L"已发起启动，尚未检测到应用窗口。请查看 Windows 提示。");
+            } else {
+                notice(launchGuidance_.empty() ? L"已打开 " + std::wstring(toolInfo(jobTool_).name) : launchGuidance_);
+            }
+            break;
+        }
         }
     } catch (const UserError& error) {
         notice(error.message());
@@ -633,8 +671,14 @@ void Application::install(Tool tool) {
             path = path.parent_path() / L"CC Switch 4.0.60";
         }
     }
+    shownInstallStage_ = InstallStage::Downloading;
+    installStage_.store(shownInstallStage_);
     startJob(Job::Install, tool, tool == Tool::Codex ? L"正在打开 Microsoft Store…" : L"正在下载官方安装包…",
-             [tool, path] { return WorkResult{{}, installDesktopTool(tool, path)}; });
+             [this, tool, path] {
+                 return WorkResult{{}, installDesktopTool(tool, path, [this](InstallStage stage) {
+                     installStage_.store(stage);
+                 })};
+             });
 }
 
 void Application::acquire() {
@@ -702,9 +746,8 @@ void Application::restore() {
         redraw();
         return;
     }
-    if (!launchApplication(manager_)) throw UserError(L"无法打开 CC Switch。");
-    notice(tool == Tool::DeepSeek ? L"请在 CC Switch 的 DeepSeek Harness 页移除此供应商。" :
-                                   L"请在 CC Switch 切回原供应商，并重新启动桌面应用。");
+    launch(Tool::Switch, manager_, tool == Tool::DeepSeek ? L"请在 CC Switch 的 DeepSeek Harness 页移除此供应商。" :
+                                                          L"请在 CC Switch 切回原供应商，并重新启动桌面应用。");
 }
 
 void Application::command(Control control, unsigned notification) {
