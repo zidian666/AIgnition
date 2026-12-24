@@ -331,7 +331,7 @@ void Application::createControls() {
     const auto create = [&](Control id, const wchar_t* type, const wchar_t* caption,
                             DWORD style = 0, DWORD extended = 0) {
         controls_[id - ToolLabel] = CreateWindowExW(
-            extended, type, caption, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
+            extended, type, caption, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style, 0, 0, 0, 0, window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
     };
     const auto label = [&](Control id, const wchar_t* caption) {
@@ -481,8 +481,8 @@ void Application::layout() {
 
     place(ManagerLabel, left, 129, 120, 36);
     place(ManagerName, field, 129, fieldWidth, 36);
-    place(ManagerStatus, right, 129, edge - right - 103, 36);
-    place(ImportStatus, edge - 96, 129, 96, 36);
+    place(ManagerStatus, right, 129, edge - right - 103, 32);
+    place(ImportStatus, edge - 96, 129, 96, 32);
     place(ManagerPath, field, 165, fieldWidth, 24);
     place(ViewManagerPath, right, 164, smallAction, 30);
     place(ChooseManagerPath, middleAction, 164, smallAction, 30);
@@ -1207,6 +1207,7 @@ void Application::command(Control control, unsigned notification) {
         } else {
             notice(L"已重新检测安装状态。");
         }
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         break;
     default: break;
         }
