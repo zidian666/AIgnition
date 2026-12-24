@@ -22,6 +22,7 @@ constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
+constexpr std::wstring_view installPathUnsupported = L"不支持配置安装路径";
 constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr COLORREF background = RGB(255, 255, 255);
 constexpr COLORREF textColor = RGB(23, 24, 26);
@@ -337,7 +338,7 @@ void Application::createControls() {
     SendMessageW(get(ToolSelector), CB_SETCURSEL, 0, 0);
     status(ToolStatus);
     path(ToolPath);
-    label(ToolPathNote, L"不支持配置安装路径");
+    create(ToolPathNote, L"STATIC", installPathUnsupported.data(), SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX);
     button(ChooseToolPath, L"更改目录");
     button(LocateTool, L"手动定位");
     button(InstallTool, L"安装");
@@ -410,62 +411,76 @@ void Application::layout() {
     const int top = std::max(0L, (client.bottom - px(windowHeight)) / 2);
     content_ = {origin, top, origin + px(width), top + px(windowHeight)};
 
-    constexpr int left = 32, field = 162;
+    constexpr int left = 32, field = 162, actionsInset = 17, gap = 12;
     const int edge = width - 18;
-    const int fieldWidth = 368 + (width - windowWidth) / 2;
+    int launchWidth = 164;
+    int widestLaunch = launchWidth;
+    int noteWidth = 144;
+    if (const auto dc = GetDC(window_)) {
+        const auto measure = [&](std::wstring_view text, HFONT font) {
+            const auto oldFont = SelectObject(dc, font);
+            SIZE size{};
+            GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size);
+            SelectObject(dc, oldFont);
+            return MulDiv(size.cx, 96, dpi_);
+        };
+        noteWidth = measure(installPathUnsupported, secondaryFont_) + 2;
+        for (unsigned index = 0; index < harnessCount; ++index) {
+            const auto tool = static_cast<Tool>(index);
+            const auto caption = L"启动 " + std::wstring(toolInfo(tool).name);
+            const int buttonWidth = std::max(164, measure(caption, labelFont_) + 26);
+            widestLaunch = std::max(widestLaunch, buttonWidth);
+            if (tool == selected()) launchWidth = buttonWidth;
+        }
+        ReleaseDC(window_, dc);
+    }
+    const int requiredActionsWidth = widestLaunch + gap + 84;
+    const int fieldWidth = std::min(368 + (width - windowWidth) / 2,
+                                    edge - field - actionsInset - requiredActionsWidth);
     const int fieldEnd = field + fieldWidth;
-    const int right = fieldEnd + 23;
+    const int right = fieldEnd + actionsInset;
+    const int actionsWidth = edge - right;
+    const int halfWidth = (actionsWidth - gap) / 2;
+    const int secondAction = right + halfWidth + gap;
+    const int smallAction = (actionsWidth - 2 * gap) / 3;
+    const int middleAction = right + smallAction + gap;
+    const int lastAction = edge - smallAction;
+    const bool configurable = toolInfo(selected()).configurablePath;
+
     place(ToolLabel, left, 34, 120, 36);
-    place(ToolSelector, field, 34, fieldWidth, 162);
-    place(ToolStatus, right, 34, edge - right - (installed_ ? 0 : 94), 36);
-    place(InstallTool, edge - 86, 34, 86, 36);
-    place(ToolPath, field, 76, edge - field - 254, 22);
-    place(ToolPathNote, field, 76, fieldWidth, 22);
-    place(ChooseToolPath, edge - 247, 74, 80, 26);
-    place(LocateTool, edge - 162, 74, 80, 26);
-    place(Refresh, edge - 77, 74, 77, 26);
+    place(ToolSelector, field, 34, fieldWidth, 42 + 30 * harnessCount);
+    place(ToolStatus, right, 34, installed_ ? actionsWidth : lastAction - right - gap, 36);
+    place(InstallTool, lastAction, 34, smallAction, 36);
+    place(ToolPath, field, 76, configurable ? fieldWidth : fieldWidth - noteWidth - gap, 22);
+    place(ToolPathNote, fieldEnd - noteWidth, 76, noteWidth, 22);
+    place(LocateTool, right, 74, smallAction, 26);
+    place(ChooseToolPath, middleAction, 74, smallAction, 26);
+    place(Refresh, lastAction, 74, smallAction, 26);
 
     place(ManagerLabel, left, 129, 120, 36);
     place(ManagerName, field, 129, fieldWidth, 36);
     place(ManagerStatus, right, 129, edge - right - 103, 36);
     place(ImportStatus, edge - 96, 129, 96, 36);
-    wchar_t caption[1024]{};
-    const HDC dc = GetDC(window_);
-    int pathWidth = fieldWidth - 75;
-    int launchWidth = 164;
-    if (dc) {
-        const auto measure = [&](Control control, HFONT font) {
-            const auto length = GetWindowTextW(get(control), caption, std::size(caption));
-            const auto oldFont = SelectObject(dc, font);
-            SIZE size{};
-            GetTextExtentPoint32W(dc, caption, length, &size);
-            SelectObject(dc, oldFont);
-            return MulDiv(size.cx, 96, dpi_);
-        };
-        pathWidth = std::min(pathWidth, measure(ManagerPath, secondaryFont_) + 3);
-        launchWidth = std::max(launchWidth, measure(Launch, labelFont_) + 26);
-        ReleaseDC(window_, dc);
-    }
-    place(ManagerPath, field, 165, pathWidth, 24);
-    place(LocateManager, field + pathWidth + 12, 164, 80, 26);
-    place(ChooseManagerPath, edge - 167, 164, 76, 26);
-    place(InstallManager, edge - 84, 162, 84, 30);
-    place(OpenManager, edge - 66, 164, 66, 26);
+    place(ManagerPath, field, 165, fieldWidth, 24);
+    place(LocateManager, right, 164, smallAction, 26);
+    place(ChooseManagerPath, middleAction, 164, smallAction, 26);
+    place(InstallManager, lastAction, 162, smallAction, 30);
+    place(OpenManager, lastAction, 164, smallAction, 26);
 
     place(ActivationLabel, left, 226, 120, 36);
     activationFrame_ = {origin + px(field), top + px(226), origin + px(fieldEnd), top + px(262)};
     place(ActivationCode, field + 14, 234, fieldWidth - 55, 23);
     place(ToggleMask, fieldEnd - 37, 229, 33, 30);
-    place(Acquire, fieldEnd + 17, 226, 126, 36);
-    place(Configure, fieldEnd + 157, 226, 98, 36);
+    place(Acquire, right, 226, halfWidth, 36);
+    place(Configure, secondAction, 226, edge - secondAction, 36);
     place(ApiAddress, field, 269, edge - field, 24);
 
     place(LaunchLabel, left, 332, 120, 40);
-    place(ConfigurationStatus, field, 332, edge - field - launchWidth - 158, 40);
-    place(Test, edge - launchWidth - 142, 332, 128, 40);
+    place(ConfigurationStatus, field, 332, fieldWidth, 40);
+    place(Test, right, 332, edge - launchWidth - gap - right, 40);
     place(Launch, edge - launchWidth, 332, launchWidth, 40);
-    place(Notice, left, 377, edge - left - 90, 29);
-    place(Restore, edge - 80, 377, 80, 25);
+    place(Notice, left, 377, fieldEnd - left, 29);
+    place(Restore, right, 377, smallAction, 25);
 }
 
 LRESULT CALLBACK Application::selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l,
@@ -684,14 +699,10 @@ void Application::redraw() {
     if (installed_) toolPath = installed_.path.wstring();
     else if (info.configurablePath) toolPath = destination(tool).wstring();
     set(ToolPath, toolPath);
-    show(ToolPath, info.configurablePath);
+    show(ToolPath, !toolPath.empty());
     show(ToolPathNote, !info.configurablePath);
-    if (installed_ && !info.configurablePath) {
-        SetWindowTextW(get(ChooseToolPath), L"查看路径");
-    } else {
-        SetWindowTextW(get(ChooseToolPath), L"更改目录");
-    }
-    show(ChooseToolPath, (!installed_ && info.configurablePath) || (installed_ && !info.configurablePath));
+    set(ChooseToolPath, installed_ ? L"查看路径" : L"更改目录");
+    show(ChooseToolPath, installed_ || info.configurablePath);
     show(InstallTool, !installed_);
     set(InstallTool, storePending_[index] ? L"打开商店" : L"安装");
     show(LocateTool, true);
@@ -768,9 +779,8 @@ void Application::locate(Tool tool) {
 }
 
 void Application::selectPath(Tool tool) {
-    if (tool == selected() && installed_ && !toolInfo(tool).configurablePath) {
-        MessageBoxW(window_, (std::wstring(L"已安装位置\n") + installed_.path.wstring() +
-                              L"\n\n不支持配置安装路径").c_str(), title, MB_OK | MB_ICONINFORMATION);
+    if (tool == selected() && installed_) {
+        MessageBoxW(window_, installed_.path.c_str(), L"已安装位置", MB_OK | MB_ICONINFORMATION);
         return;
     }
     const auto path = chooseDirectory(window_, destination(tool).parent_path());
