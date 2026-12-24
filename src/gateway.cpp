@@ -1,5 +1,4 @@
 #include "gateway.hpp"
-#include "demo.hpp"
 
 #include <wincrypt.h>
 #include <nlohmann/json.hpp>
@@ -29,6 +28,23 @@ bool safeToken(std::string_view value, std::size_t max) {
 
 bool safeModel(std::string_view value) {
     return safeToken(value, 256) && value.find(',') == value.npos;
+}
+
+void addModel(std::vector<std::string>& models, Tool tool, const std::string& model) {
+    if (safeModel(model) && (tool != Tool::Claude || isClaudeDesktopModel(model)) &&
+        std::find(models.begin(), models.end(), model) == models.end()) models.push_back(model);
+}
+
+std::vector<std::string> savedModels(const Json& data, std::string_view field, Tool tool) {
+    std::vector<std::string> models;
+    const auto list = data.find(field);
+    if (list == data.end()) return models;
+    if (!list->is_array()) throw UserError(L"模型列表格式无效。");
+    for (const auto& entry : *list) {
+        if (!entry.is_string()) throw UserError(L"模型列表格式无效。");
+        addModel(models, tool, entry.get_ref<const std::string&>());
+    }
+    return models;
 }
 
 bool allowedProtocol(Tool tool, std::string_view protocol) {
@@ -158,10 +174,16 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
     config.model = getString(json, "model");
     config.auth = getString(json, "auth", "bearer");
     config.issuedApi = getString(json, "issued_api");
+    config.availableModels = savedModels(json, "models", tool);
+    config.chosenModels = savedModels(json, "chosen_models", tool);
     if (!allowedProtocol(tool, config.protocol)) throw UserError(L"当前桌面工具不支持服务返回的接口协议。");
     if (!safeToken(config.key, 4096) || (!safeModel(config.model) && !(config.model.empty() && !config.issuedApi.empty()))) {
         throw UserError(L"服务返回的 API Key 或模型名无效。");
     }
+    if (!config.chosenModels.empty() && config.chosenModels.front() != config.model) {
+        throw UserError(L"保存的默认模型与模型选择不一致。");
+    }
+    if (config.availableModels.empty()) addModel(config.availableModels, tool, config.model);
     if (config.auth != "bearer" && !(config.protocol == "anthropic" && config.auth == "x-api-key")) {
         throw UserError(L"当前协议不支持服务返回的鉴权方式。");
     }
@@ -169,7 +191,7 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
         throw UserError(L"通过 CC Switch 导入 Claude 配置请使用 Bearer 鉴权。");
     }
     config.baseUrl = getString(json, "base_url");
-    if (!isDemoGateway(config)) config.baseUrl = normalizeBaseUrl(std::move(config.baseUrl), config.protocol);
+    config.baseUrl = normalizeBaseUrl(std::move(config.baseUrl), config.protocol);
     if (!config.issuedApi.empty() && normalizeBaseUrl(config.issuedApi, config.protocol) != config.baseUrl) {
         throw UserError(L"服务返回的 API 地址无效。");
     }
@@ -202,15 +224,15 @@ GatewayConfig parseToolHubConfig(Tool tool, std::string_view body) {
     return config;
 }
 
-std::string selectToolHubModel(Tool tool, std::string_view body) {
+std::vector<std::string> listToolHubModels(Tool tool, std::string_view body) {
+    std::vector<std::string> models;
     const auto json = Json::parse(body, nullptr, false);
-    if (!json.is_object() || !json.contains("data") || !json["data"].is_array()) return {};
+    if (!json.is_object() || !json.contains("data") || !json["data"].is_array()) return models;
     for (const auto& entry : json["data"]) {
         if (!entry.is_object() || !entry.contains("id") || !entry["id"].is_string()) continue;
-        const auto& model = entry["id"].get_ref<const std::string&>();
-        if (safeModel(model) && (tool != Tool::Claude || isClaudeDesktopModel(model))) return model;
+        addModel(models, tool, entry["id"].get_ref<const std::string&>());
     }
-    return {};
+    return models;
 }
 
 GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode) {
@@ -218,13 +240,11 @@ GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode) 
     if (code.empty()) throw UserError(L"请输入激活码。");
     if (code.size() > 2048) throw UserError(L"激活码过长。");
     const auto endpoint = activationOverride();
-    const bool demo = endpoint.empty() && code == "AI-DEMO-2026";
-    const bool toolHub = endpoint.empty() && !demo;
+    const bool toolHub = endpoint.empty();
     const auto request = toolHub ? Json{{"code", code}}.dump() :
         Json{{"activation_code", code}, {"tool", toolInfo(tool).id}, {"client_version", "0.1.0"}}.dump();
     SecureZeroMemory(code.data(), code.size());
-    const auto response = demo ? demoRequest(L"/activate", jsonHeaders, request) :
-        httpsRequest(L"POST", toolHub ? toolHubActivation : endpoint.c_str(), jsonHeaders, request, limit);
+    const auto response = httpsRequest(L"POST", toolHub ? toolHubActivation : endpoint.c_str(), jsonHeaders, request, limit, toolHub);
     if (toolHub) checkToolHubActivation(response.status);
     else checkStatus(response.status, true);
     auto config = toolHub ? parseToolHubConfig(tool, response.body) : parseGatewayConfig(tool, response.body);
@@ -234,11 +254,12 @@ GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode) 
         auto headers = L"Accept: application/json\r\nAuthorization: Bearer " + wide(config.key) + L"\r\n";
         if (config.protocol == "anthropic") headers += L"anthropic-version: 2023-06-01\r\n";
         try {
-            const auto models = httpsRequest(L"GET", wide(base + "/models"), headers, {}, limit);
-            if (models.status == 200) config.model = selectToolHubModel(tool, models.body);
+            const auto models = httpsRequest(L"GET", wide(base + "/models"), headers, {}, limit, true);
+            if (models.status == 200) config.availableModels = listToolHubModels(tool, models.body);
         } catch (const UserError&) {
             // A failed model lookup must not discard successfully issued credentials.
         }
+        if (!config.availableModels.empty()) config.model = config.availableModels.front();
     }
     return config;
 }
@@ -286,6 +307,8 @@ void saveConfiguration(Tool tool, const GatewayConfig& config, const fs::path& d
     Json json{{"base_url", config.baseUrl}, {"protocol", config.protocol}, {"model", config.model},
               {"auth", config.auth}, {"protected_api_key", protect(config.key)}};
     if (!config.issuedApi.empty()) json["issued_api"] = config.issuedApi;
+    if (!config.availableModels.empty()) json["models"] = config.availableModels;
+    if (!config.chosenModels.empty()) json["chosen_models"] = config.chosenModels;
     if (config.expiresAt) json["expires_at"] = config.expiresAt;
     writeFileAtomic(configPath(tool, directory), json.dump(2) + "\n");
 }
@@ -295,6 +318,7 @@ std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& direct
     if (!fs::exists(path)) return std::nullopt;
     auto json = Json::parse(readFile(path, limit), nullptr, false);
     if (!json.is_object()) throw UserError(L"本地配置格式错误，请重新获取。");
+    if (getString(json, "base_url").starts_with("http://127.0.0.1:17487")) return std::nullopt;
     json["api_key"] = unprotect(getString(json, "protected_api_key"));
     return parseGatewayConfig(tool, json.dump());
 }
@@ -331,8 +355,7 @@ void testConnection(const GatewayConfig& config) {
     }
     const auto url = wide(inferenceUrl(config));
     const auto request = body.dump();
-    const auto result = isDemoGateway(config) ? demoInferenceRequest(url, headers, request) :
-                                                httpsRequest(L"POST", url, headers, request, limit);
+    const auto result = httpsRequest(L"POST", url, headers, request, limit, !config.issuedApi.empty());
     checkStatus(result.status, false);
     const auto data = Json::parse(result.body, nullptr, false);
     const char* contentField = responses ? "output" : config.protocol == "anthropic" ? "content" : "choices";

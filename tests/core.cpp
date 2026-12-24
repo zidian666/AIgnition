@@ -1,5 +1,4 @@
 #include "configuration.hpp"
-#include "demo.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -105,6 +104,13 @@ void testDesktopConfigurationDetection(const fs::path& folder) {
         "base_url = \"https://example.invalid/v1\"\nexperimental_bearer_token = \"";
     writeFileAtomic(codex / L"config.toml", before + mockKey + "\" # token\n");
     require(configurationMatches(Tool::Codex, codexConfig), "Active Codex provider could not be detected");
+    auto codexSelection = codexConfig;
+    codexSelection.chosenModels = {"desk-model", "second", "third", "fourth", "fifth", "sixth"};
+    require(finalizeGatewayConfiguration(Tool::Codex, codexSelection) && configurationMatches(Tool::Codex, codexSelection),
+            "Codex did not apply the complete model list");
+    const auto catalog = Json::parse(readFile(codex / L"ai-access-model-catalog.json", 65536));
+    require(catalog["models"].size() == 6 && catalog["models"][5]["slug"] == "sixth",
+            "Codex catalog dropped a checked model");
     writeFileAtomic(codex / L"config.toml", before + "replacement\"\n");
     require(!configurationMatches(Tool::Codex, codexConfig), "Old Codex credentials appeared configured");
 
@@ -113,11 +119,17 @@ void testDesktopConfigurationDetection(const fs::path& folder) {
     const auto patch = dsh / L"profiles" / L"desktop" / L"cordis.patch.yml";
     const std::string profiles =
         "- id: llm-pi-ai\n  config:\n    providers:\n      gateway:\n"
-        "        baseURL: https://example.invalid/v1\n        apiKeyEnv: CC_SWITCH_DSH_GATEWAY\n"
-        "        models:\n        - id: desk-model\n";
+        "        displayName: AI 接入助手\n        baseURL: https://example.invalid/v1\n        apiKeyEnv: CC_SWITCH_DSH_GATEWAY\n"
+        "        models:\n        - id: desk-model\n      unrelated:\n        baseURL: https://untouched.invalid/v1\n";
     writeFileAtomic(patch, profiles);
     writeFileAtomic(dsh / L".credentials.yaml", std::string("refs:\n  CC_SWITCH_DSH_GATEWAY: '") + mockKey + "'\n");
     require(configurationMatches(Tool::DeepSeek, deepSeekConfig), "Desktop DeepSeek provider could not be detected");
+    auto deepSeekSelection = deepSeekConfig;
+    deepSeekSelection.chosenModels = codexSelection.chosenModels;
+    require(finalizeGatewayConfiguration(Tool::DeepSeek, deepSeekSelection) && configurationMatches(Tool::DeepSeek, deepSeekSelection),
+            "DeepSeek did not apply the complete model list");
+    require(readFile(patch, 16384).find("      unrelated:\n        baseURL: https://untouched.invalid/v1\n") != std::string::npos,
+            "Applying the DeepSeek model list altered another provider");
     writeFileAtomic(dsh / L".credentials.yaml", std::string("refs:\n  CC_SWITCH_DSH_OTHER: '") + mockKey + "'\n");
     require(!configurationMatches(Tool::DeepSeek, deepSeekConfig), "Credential from another provider was accepted");
 }
@@ -153,6 +165,18 @@ void testCodeBuddyRestore(const fs::path& folder) {
     expected["unrelated-edit"] = true;
     require(load() == expected, "Restore discarded unrelated settings");
     require(!hasCodeBuddyBackup(backup), "Restore record persisted after restoring");
+
+    config.chosenModels = {config.model, "two", "three", "four", "five", "six"};
+    applyCodeBuddy(config, models, backup);
+    require(load()["availableModels"].size() == 7 && load()["availableModels"][6] == "six",
+            "CodeBuddy did not add all six models");
+    config.chosenModels = {config.model, "six"};
+    applyCodeBuddy(config, models, backup);
+    require(load()["availableModels"] == Json::array({"other", "desk-model", "six"}),
+            "CodeBuddy kept a previously selected model after it was deselected");
+    restoreCodeBuddy(models, backup);
+    require(load() == expected, "CodeBuddy did not restore all model changes");
+    config.chosenModels.clear();
 
     applyCodeBuddy(config, models, backup);
     applied = load();
@@ -234,6 +258,12 @@ void testClaudeDesktopGateway(const fs::path& folder) {
     writeFileAtomic(path, profile.dump());
     require(finalizeClaudeDesktopGateway(local, gateway) && readFile(path, 4096) == profile.dump(),
             "An already finalized profile was rewritten");
+    auto selection = gateway;
+    selection.chosenModels = {gateway.model, "claude-opus-two", "claude-sonnet-three", "claude-haiku-four",
+                              "claude-sonnet-five", "claude-opus-six"};
+    require(finalizeClaudeDesktopGateway(local, selection) &&
+            Json::parse(readFile(path, 4096))["inferenceModels"] == selection.chosenModels,
+            "Claude Desktop limited the selected models");
     require(!fs::exists(local / L"Claude") && !fs::exists(library.parent_path() / L"claude_desktop_config.json"),
             "Finalizing the gateway unexpectedly modified install-time settings");
 }
@@ -267,6 +297,12 @@ void testClaudeCodeGateway(const fs::path& folder) {
     writeFileAtomic(global, prior.dump());
     require(finalizeClaudeCodeGateway(settings, global, config) && readFile(global, 4096) == prior.dump(),
             "An already completed onboarding file was rewritten");
+    auto selection = config;
+    selection.chosenModels = {config.model, "two", "three", "four", "five", "six"};
+    require(finalizeClaudeCodeGateway(settings, global, selection), "Claude Code did not apply a model list");
+    const auto updated = Json::parse(readFile(settings, 4096));
+    require(updated["modelPicker"]["options"].size() == 6 && updated["modelPicker"]["options"][5]["model"] == "six" &&
+            updated["language"] == "zh-CN", "Claude Code lost a selected model or unrelated setting");
 }
 
 void testUninstallRoutes(const fs::path& folder) {
@@ -307,27 +343,6 @@ void testCodeBuddyInstallation(const fs::path& folder) {
             "The official WorkBuddy Code CN executable was not detected");
 }
 
-void testDemoService(const fs::path& folder) {
-    constexpr wchar_t headers[] = L"Content-Type: application/json\r\n";
-    const auto invalid = demoRequest(L"/activate", headers, R"({"activation_code":"wrong","tool":"codex"})");
-    require(invalid.status == 401, "The demo accepted an invalid activation code");
-    for (unsigned index = 0; index < harnessCount; ++index) {
-        const auto tool = static_cast<Tool>(index);
-        const auto request = Json{{"activation_code", "AI-DEMO-2026"}, {"tool", toolInfo(tool).id}}.dump();
-        const auto response = demoRequest(L"/activate", headers, request);
-        require(response.status == 200, "Demo activation failed for a supported tool");
-        const auto config = parseGatewayConfig(tool, response.body);
-        require(isDemoGateway(config), "Demo activation returned a non-demo gateway");
-        testConnection(config);
-        saveConfiguration(tool, config, folder);
-        const auto reloaded = loadConfiguration(tool, folder);
-        require(reloaded && reloaded->key == config.key && reloaded->baseUrl == config.baseUrl,
-                "A demo credential could not be reloaded from the vault");
-        const auto denied = demoInferenceRequest(wide(inferenceUrl(config)), headers, "{}");
-        require(denied.status == 401, "The demo endpoint accepted an unauthenticated inference request");
-    }
-}
-
 void testToolHubContract(const fs::path& folder) {
     const auto response = R"({"api":"https://gateway.invalid/v1","key":"example-key","expires_at":"2030-01-01T02:30:00.125+02:30"})";
     const auto codex = parseToolHubConfig(Tool::Codex, response);
@@ -342,13 +357,16 @@ void testToolHubContract(const fs::path& folder) {
     const auto stored = loadConfiguration(Tool::Claude, folder);
     require(stored && stored->model.empty() && stored->issuedApi == claude.issuedApi && stored->key == claude.key,
             "ToolHub credentials without a model should survive DPAPI storage");
+    writeFileAtomic(folder / L"claude-desktop.json", R"({"base_url":"http://127.0.0.1:17487","protected_api_key":"old"})");
+    require(!loadConfiguration(Tool::Claude, folder), "The assistant loaded the retired loopback gateway");
 
     const auto models = R"({"data":[{"id":"bad model"},{"id":"hy3"},{"id":"claude-sonnet-test"}]})";
-    require(selectToolHubModel(Tool::Codex, models) == "hy3", "ToolHub should select an actual listed model");
-    require(selectToolHubModel(Tool::Claude, models) == "claude-sonnet-test" &&
-            selectToolHubModel(Tool::Claude, R"({"data":[{"id":"hy3"}]})").empty(),
+    require(listToolHubModels(Tool::Codex, models) == std::vector<std::string>{"hy3", "claude-sonnet-test"},
+            "ToolHub should keep every valid listed model in order");
+    require(listToolHubModels(Tool::Claude, models) == std::vector<std::string>{"claude-sonnet-test"} &&
+            listToolHubModels(Tool::Claude, R"({"data":[{"id":"hy3"}]})").empty(),
             "Claude Desktop should select a recognized model name");
-    require(selectToolHubModel(Tool::Codex, R"({"error":"unavailable"})").empty(), "Missing model list was accepted");
+    require(listToolHubModels(Tool::Codex, R"({"error":"unavailable"})").empty(), "Missing model list was accepted");
     rejects([] { parseToolHubConfig(Tool::Codex,
                    R"({"api":"https://gateway.invalid","key":"example-key","expires_at":"2030-02-30T00:00:00Z"})"); },
             "Invalid RFC 3339 date was accepted");
@@ -371,7 +389,6 @@ int main() {
         testClaudeCodeGateway(folder.path);
         testUninstallRoutes(folder.path);
         testCodeBuddyInstallation(folder.path);
-        testDemoService(folder.path / L"demo-credentials");
         testToolHubContract(folder.path / L"toolhub-credentials");
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;

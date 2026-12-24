@@ -1,5 +1,4 @@
 #include "configuration.hpp"
-#include "demo.hpp"
 #include "installer.hpp"
 
 #include <commctrl.h>
@@ -78,6 +77,77 @@ std::wstring versionLabel(const Installation& installation) {
 bool sameInstallation(const Installation& left, const Installation& right) {
     return left && right && left.executable == right.executable && left.appId == right.appId &&
            left.packageFullName == right.packageFullName;
+}
+
+struct ModelChoice {
+    Tool tool;
+    std::vector<std::string> available;
+    std::vector<std::string> selected;
+    bool ready = false;
+};
+
+INT_PTR CALLBACK modelChoiceDialog(HWND window, UINT message, WPARAM w, LPARAM l) {
+    constexpr int modelList = 111, selectionSummary = 112;
+    if (message == WM_INITDIALOG) {
+        auto& choice = *reinterpret_cast<ModelChoice*>(l);
+        SetWindowLongPtrW(window, DWLP_USER, l);
+        const auto title = L"选择 " + std::wstring(toolInfo(choice.tool).name) + L" 模型";
+        SetWindowTextW(window, title.c_str());
+        const auto list = GetDlgItem(window, modelList);
+        ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        RECT bounds{};
+        GetClientRect(list, &bounds);
+        LVCOLUMNW column{};
+        column.mask = LVCF_WIDTH;
+        column.cx = bounds.right - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window));
+        ListView_InsertColumn(list, 0, &column);
+        for (const auto& model : choice.available) {
+            auto name = wide(model);
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = ListView_GetItemCount(list);
+            item.pszText = name.data();
+            const auto inserted = ListView_InsertItem(list, &item);
+            if (inserted < 0) {
+                EndDialog(window, IDCANCEL);
+                return TRUE;
+            }
+            if (std::find(choice.selected.begin(), choice.selected.end(), model) != choice.selected.end()) {
+                ListView_SetCheckState(list, inserted, TRUE);
+            }
+        }
+        choice.ready = true;
+    }
+    auto* choice = reinterpret_cast<ModelChoice*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!choice || !choice->ready) return FALSE;
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    bool added = false;
+    if (message == WM_NOTIFY) {
+        const auto* notification = reinterpret_cast<const NMHDR*>(l);
+        if (notification->idFrom != modelList || notification->code != LVN_ITEMCHANGED) return FALSE;
+        const auto* change = reinterpret_cast<const NMLISTVIEW*>(l);
+        if (((change->uOldState ^ change->uNewState) & LVIS_STATEIMAGEMASK) == 0) return FALSE;
+        added = (change->uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
+    } else if (message != WM_INITDIALOG && !(message == WM_COMMAND && LOWORD(w) == IDOK)) {
+        return FALSE;
+    }
+    const auto list = GetDlgItem(window, modelList);
+    choice->selected.clear();
+    for (int index = 0; index < ListView_GetItemCount(list); ++index) {
+        if (ListView_GetCheckState(list, index)) choice->selected.push_back(choice->available[index]);
+    }
+    const auto count = choice->selected.size();
+    const auto summary = L"已选 " + std::to_wstring(count) + L" 个模型 · 列表中首个选中的模型为默认";
+    SetDlgItemTextW(window, selectionSummary, summary.c_str());
+    EnableWindow(GetDlgItem(window, IDOK), count != 0);
+    if (added && count > 4 && (choice->tool == Tool::Claude || choice->tool == Tool::ClaudeCode)) {
+        MessageBoxW(window, L"建议最多配置4个模型", L"选择模型", MB_OK | MB_ICONINFORMATION);
+    }
+    if (message == WM_COMMAND && count != 0) EndDialog(window, IDOK);
+    return TRUE;
 }
 
 std::wstring launchError(DWORD code) {
@@ -742,13 +812,6 @@ void Application::refresh() {
         config_.reset();
         notice(L"无法读取本地配置，请重新获取。");
     }
-    if (config_ && isDemoGateway(*config_)) {
-        try {
-            startDemoServer();
-        } catch (const UserError& error) {
-            notice(error.message());
-        }
-    }
     synchronizeConfig();
     redraw();
 }
@@ -796,7 +859,7 @@ void Application::redraw() {
     const bool hasCode = GetWindowTextLengthW(get(ActivationCode)) > 0;
     set(Acquire, busy && job_ == Job::Acquire ? L"获取中…" : canUse ? (hasCode ? L"重新获取" : L"已获取") : L"获取 API 配置");
     set(ConfigurationStatus, config_ && config_->expired() ? L"Key 已到期" :
-        canUse && config_->model.empty() ? L"缺少可用模型" :
+        canUse && config_->availableModels.empty() ? L"缺少可用模型" :
         applied_ && verified_[index] ? L"连接正常" :
         applied_ ? L"已配置 · 待测试" : pending_[index] ? L"待确认" : L"待配置");
     for (const auto control : {ToolSelector, ChooseToolPath, ViewToolPath, InstallTool, UninstallTool, ChooseManagerPath,
@@ -805,7 +868,7 @@ void Application::redraw() {
     enable(Launch, !busy && static_cast<bool>(installed_));
     enable(Acquire, !busy && hasCode);
     enable(CopyApi, !busy && canUse);
-    enable(Configure, !busy && canUse && !config_->model.empty() && (tool == Tool::CodeBuddy || static_cast<bool>(manager_)));
+    enable(Configure, !busy && canUse && !config_->availableModels.empty());
     enable(Test, !busy && canUse && applied_);
     const bool canRestore = tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) :
                             manager_ && (applied_ || pending_[index]);
@@ -1003,8 +1066,7 @@ void Application::finishJob() {
                 InvalidateRect(get(ToggleMask), nullptr, FALSE);
             }
             synchronizeConfig();
-            notice(isDemoGateway(*config_) ? L"已获取本机演示 API 配置，Key 已加密保存。" :
-                   config_->model.empty() ? L"已获取 API/KEY。网关未返回当前工具可用的模型，可先复制凭证。" :
+            notice(config_->model.empty() ? L"已获取 API/KEY。网关未返回当前工具可用的模型，可先复制凭证。" :
                                              L"已获取 API 配置，Key 已加密保存。");
             break;
         case Job::Install:
@@ -1061,8 +1123,7 @@ void Application::finishJob() {
         case Job::Test:
             synchronizeConfig();
             verified_[static_cast<unsigned>(jobTool_)] = applied_;
-            notice(!applied_ ? L"网关已响应，本地配置有变动，请重新配置。" :
-                config_ && isDemoGateway(*config_) ? L"本机演示网关已通过连接测试。" : L"API 地址、协议和模型已通过连接测试。");
+            notice(!applied_ ? L"网关已响应，本地配置有变动，请重新配置。" : L"API 地址、协议和模型已通过连接测试。");
             break;
         case Job::Import: {
             const auto outcome = *result.launch;
@@ -1228,14 +1289,33 @@ void Application::configure() {
         notice(L"请先获取有效的 API 配置。");
         return;
     }
-    if (config_->model.empty()) {
+    if (config_->availableModels.empty()) {
         notice(L"当前 API 没有返回可用于该工具的模型。");
         return;
     }
     const auto tool = selected();
-    if (tool == Tool::Claude || tool == Tool::ClaudeCode) finishGatewayConfiguration();
+    const auto previous = config_->selectedModels();
+    ModelChoice choice{tool, config_->availableModels, {previous.begin(), previous.end()}};
+    const auto answer = DialogBoxParamW(instance_, MAKEINTRESOURCEW(110), window_, modelChoiceDialog,
+                                        reinterpret_cast<LPARAM>(&choice));
+    if (answer == -1) throw UserError(L"无法打开模型列表。");
+    if (answer != IDOK) return;
+    if (!config_ || config_->expired() || config_->availableModels != choice.available) {
+        notice(L"API 配置已更新，请重新选择模型。");
+        return;
+    }
+    const bool choiceChanged = config_->chosenModels != choice.selected;
+    if (choiceChanged) {
+        auto updated = *config_;
+        updated.model = choice.selected.front();
+        updated.chosenModels = std::move(choice.selected);
+        saveConfiguration(tool, updated, appDataDirectory());
+        config_ = std::move(updated);
+        verified_[static_cast<unsigned>(tool)] = false;
+    }
+    finishGatewayConfiguration();
     if (tool == Tool::CodeBuddy) {
-        if (!applied_) applyCodeBuddy(*config_, codeBuddyModels(), appDataDirectory());
+        if (choiceChanged || !applied_) applyCodeBuddy(*config_, codeBuddyModels(), appDataDirectory());
         synchronizeConfig();
         notice(L"配置已应用。在 CodeBuddy IDE 中选择所配置的模型。");
     } else if (applied_) {
@@ -1359,7 +1439,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CoUninitialize();
         return 1;
     }
-    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&common);
     ai::Application app(instance);
     if (!app.create()) {

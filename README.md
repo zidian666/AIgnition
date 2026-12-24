@@ -19,8 +19,8 @@ ctest --test-dir build --output-on-failure
 
 1. 选择工具。已安装的应用会显示版本和路径。检测不到时，可以安装，或通过「查看路径」选择已安装的程序。支持选目录的安装器默认使用盘符最大的可写本地固定盘，空间不足时回退到当前用户的本地应用数据目录。
 2. 需要 CC Switch 的工具会显示该管理工具的安装状态和导入能力。助手可以从项目官方发布页下载已校验的便携版。Codex 可通过 ToolHub 下载离线 MSIX 和许可证并使用 Windows 管理员权限预配，也可选择 Microsoft Store。Claude Desktop 优先使用 ToolHub 的 MSIX。DeepSeek 和 CodeBuddy 会打开各自的安装向导并传入所选目录。
-3. 输入激活码并点击「获取 API 配置」。获取有效配置后，「复制API/KEY」可将 API 地址和 API Key 一起复制到剪贴板。点击下方的「配置」后，Codex、Claude Desktop、Claude Code 和 DeepSeek 通过 CC Switch 的供应商导入确认框应用配置，CodeBuddy IDE 则更新用户级 `models.json`。DeepSeek 和 CodeBuddy 首次应用后，在桌面应用的模型菜单里选择新模型。
-4. 「测试连接」使用获取的协议、模型和 Key 发出一次最小推理请求，可能产生少量用量。「启动」打开对应的桌面应用。最终验证时，在桌面应用内另发一次请求，并在网关日志确认它走的是所配置的路由。
+3. 输入激活码并点击「获取 API 配置」。获取后可点击「复制API/KEY」。点击「配置」打开模型列表，勾选后点击「确认配置」。列表中首个选中的模型作为默认模型。Claude Code 和 Claude Desktop 每次新勾选后总数超过四个都会提示「建议最多配置4个模型」，所有勾选项仍可保存。Codex、Claude Desktop、Claude Code 和 DeepSeek 通过 CC Switch 确认启用网关，CodeBuddy IDE 更新用户级 `models.json`。
+4. 「测试连接」使用当前协议、默认模型和 Key 发出一次最小推理请求，可能产生少量用量。重启已运行的工具后，可在应用内使用本次配置的模型列表。
 
 「查看路径」直接打开已安装程序的目录。检测不到程序时，可以通过该入口选择已安装的程序。「重新检测」更新工具和管理工具的安装状态。「卸载」会先弹出当前应用的确认框，再运行桌面应用注册的卸载程序，或通过 Windows 卸载当前用户的商店应用。助手会在操作完成后自动重新检测。便携版 CC Switch 和助手安装的 Claude Code 在确认后将可执行文件移入回收站，保留配置和项目。没有注册卸载程序的外部安装可通过原安装渠道卸载。
 
@@ -35,8 +35,6 @@ Claude Code 使用 Anthropic 签名的 Windows x64 可执行文件，支持选�
 ## 激活接口
 
 默认使用 [ToolHub 的激活查询与下载接口](https://zidian6666.xyz:8090/api-docs.html)。助手向 `https://mail.zidian6666.xyz:8090/api/v1/activate` 发起 HTTPS `POST`，JSON 请求体使用 `code` 字段。接口返回 `api`、`key` 和 RFC 3339 格式的 `expires_at`。助手保留原始 API 地址供显示和复制，并从网关查询模型列表。模型列表不可用或未列出当前工具可用的模型时，仍可获取和复制 API/KEY。「测试连接」可以验证所用协议和模型是否实际可用。
-
-使用 `AI-DEMO-2026` 激活码仍可运行本机演示。服务按当前工具返回演示 API 地址、Key、协议和模型，仅监听 `127.0.0.1:17487`，并随助手退出。
 
 ### 自定义激活接口
 

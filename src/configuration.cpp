@@ -47,10 +47,17 @@ std::string urlencode(std::string_view text) {
 fs::path backupPath(const fs::path& storage) { return storage / L"codebuddy-models.backup"; }
 
 Json loadBackup(const fs::path& storage) {
-    const auto parsed = Json::parse(unprotect(readFile(backupPath(storage), configLimit)), nullptr, false);
-    if (!parsed.is_object() || !parsed.contains("after") || !parsed.at("after").is_object() ||
-        !parsed.contains("before") || !parsed.contains("id") || !parsed.at("id").is_string()) {
-        throw UserError(L"CodeBuddy 的恢复记录不可用。");
+    auto parsed = Json::parse(unprotect(readFile(backupPath(storage), configLimit)), nullptr, false);
+    if (!parsed.is_object()) throw UserError(L"CodeBuddy 的恢复记录不可用。");
+    if (!parsed.contains("changes")) {
+        parsed = Json{{"had_models", parsed.value("had_models", true)}, {"changes", Json::array({parsed})}};
+    }
+    if (!parsed.at("changes").is_array()) throw UserError(L"CodeBuddy 的恢复记录不可用。");
+    for (const auto& change : parsed.at("changes")) {
+        if (!change.is_object() || !change.contains("after") || !change.at("after").is_object() ||
+            !change.contains("before") || !change.contains("id") || !change.at("id").is_string()) {
+            throw UserError(L"CodeBuddy 的恢复记录不可用。");
+        }
     }
     return parsed;
 }
@@ -76,21 +83,21 @@ void writeRecord(const fs::path& storage, const Json& record) {
 void restoreRecord(Json& config, const Json& record) {
     auto& models = config.at("models");
     if (!models.is_array()) throw UserError(L"现有 CodeBuddy 模型列表格式有误。");
-    const auto id = record.at("id").get<std::string>();
-    const auto current = findModel(models, id);
-    if (current == models.end() || *current != record.at("after")) {
-        throw UserError(L"该模型已在 CodeBuddy 中改动，请在 IDE 中检查现有配置。");
-    }
-    if (record.at("before").is_null()) models.erase(current);
-    else *current = record.at("before");
-    if (models.empty() && !record.value("had_models", true)) config.erase("models");
-    if (record.value("added_available", false)) {
-        const auto visible = config.find("availableModels");
-        if (visible != config.end() && visible->is_array()) {
+    const auto visible = config.find("availableModels");
+    for (const auto& change : record.at("changes")) {
+        const auto id = change.at("id").get<std::string>();
+        const auto current = findModel(models, id);
+        if (current == models.end() || *current != change.at("after")) {
+            throw UserError(L"该模型已在 CodeBuddy 中改动，请在 IDE 中检查现有配置。");
+        }
+        if (change.at("before").is_null()) models.erase(current);
+        else *current = change.at("before");
+        if (change.value("added_available", false) && visible != config.end() && visible->is_array()) {
             const auto item = std::find(visible->begin(), visible->end(), Json(id));
             if (item != visible->end()) visible->erase(item);
         }
     }
+    if (models.empty() && !record.value("had_models", true)) config.erase("models");
 }
 
 std::string tomlString(std::string_view input) {
@@ -113,11 +120,34 @@ std::string tomlString(std::string_view input) {
     return {};
 }
 
-bool codexMatches(const fs::path& path, const GatewayConfig& config) {
+Json codexModelCatalog(std::span<const std::string> selection) {
+    Json models = Json::array();
+    for (const auto& model : selection) {
+        models.push_back(Json{{"slug", model}, {"display_name", model}, {"description", model},
+            {"base_instructions", "You are a coding assistant working in the user's workspace."},
+            {"default_reasoning_level", "high"}, {"supported_reasoning_levels", {
+                {{"effort", "none"}, {"description", "Off"}}, {{"effort", "high"}, {"description", "High"}}}},
+            {"shell_type", "shell_command"}, {"visibility", "list"}, {"supported_in_api", true},
+            {"priority", models.size()}, {"supports_reasoning_summaries", false}, {"support_verbosity", false},
+            {"truncation_policy", {{"mode", "bytes"}, {"limit", 10000}}}, {"supports_parallel_tool_calls", false},
+            {"context_window", 128000}, {"max_context_window", 128000}, {"effective_context_window_percent", 95},
+            {"supports_image_detail_original", false}, {"input_modalities", {"text"}}, {"supports_search_tool", false},
+            {"experimental_supported_tools", Json::array()}});
+    }
+    return Json{{"models", std::move(models)}};
+}
+
+bool codexGateway(const fs::path& path, const GatewayConfig& config, bool finalize) {
     if (!fs::exists(path)) return false;
-    std::istringstream input(readFile(path, configLimit));
-    std::string provider, model, base, token, section, line;
+    const auto before = readFile(path, configLimit);
+    std::istringstream input(before);
+    std::string provider, model, base, token, catalog, section, line;
+    const std::size_t bom = before.starts_with("\xef\xbb\xbf") ? 3 : 0;
+    input.seekg(bom);
+    std::size_t offset = bom, catalogAt = bom, catalogLength = 0;
     while (std::getline(input, line)) {
+        const auto start = offset;
+        offset += line.size() + 1;
         const auto clean = trim(line);
         if (clean.starts_with('[')) {
             const auto end = clean.find(']');
@@ -130,12 +160,42 @@ bool codexMatches(const fs::path& path, const GatewayConfig& config) {
         const auto value = clean.substr(separator + 1);
         if (section.empty() && field == "model_provider") provider = tomlString(value);
         if (section.empty() && field == "model") model = tomlString(value);
+        if (section.empty() && field == "model_catalog_json") {
+            catalog = tomlString(value);
+            catalogAt = start;
+            catalogLength = std::min(offset, before.size()) - start;
+        }
         if (!provider.empty() && section == "model_providers." + provider) {
             if (field == "base_url") base = tomlString(value);
             if (field == "experimental_bearer_token") token = tomlString(value);
         }
     }
-    return model == config.model && base == config.baseUrl && token == config.key;
+    if (model != config.model || base != config.baseUrl) return false;
+    if (token.empty()) {
+        const auto auth = path.parent_path() / L"auth.json";
+        if (fs::exists(auth)) {
+            const auto saved = readJson(auth);
+            if (saved.contains("OPENAI_API_KEY") && saved.at("OPENAI_API_KEY").is_string()) {
+                token = saved.at("OPENAI_API_KEY").get<std::string>();
+            }
+        }
+    }
+    if (token != config.key) return false;
+    if (config.chosenModels.empty()) return true;
+    const auto ownCatalog = path.parent_path() / L"ai-access-model-catalog.json";
+    const auto selection = codexModelCatalog(config.chosenModels);
+    const bool existing = fs::exists(ownCatalog) && readJson(ownCatalog) == selection;
+    if (catalog == utf8(ownCatalog.wstring()) && existing) return true;
+    if (!finalize || readFile(path, configLimit) != before) return false;
+    if (!existing) writeFileAtomic(ownCatalog, selection.dump(2) + "\n");
+    if (catalog != utf8(ownCatalog.wstring())) {
+        if (readFile(path, configLimit) != before) return false;
+        auto updated = before;
+        const auto eol = before.find("\r\n") == before.npos ? "\n" : "\r\n";
+        updated.replace(catalogAt, catalogLength, "model_catalog_json = " + Json(utf8(ownCatalog.wstring())).dump() + eol);
+        writeFileAtomic(path, updated);
+    }
+    return true;
 }
 
 bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, bool finalize) {
@@ -156,16 +216,27 @@ bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, bo
         profile.value("inferenceGatewayApiKey", std::string{}) != config.key) return false;
     const auto models = profile.find("inferenceModels");
     if (models == profile.end() || !models->is_array()) return false;
-    const bool modelMatches = std::any_of(models->begin(), models->end(), [&](const Json& model) {
-        const auto name = model.is_string() ? model.get<std::string>() :
-                          model.is_object() ? model.value("name", std::string{}) : std::string{};
-        return name == config.model || "anthropic/" + name == config.model;
-    });
-    if (!modelMatches) return false;
-    if (profile.contains("disableDeploymentModeChooser") && profile.at("disableDeploymentModeChooser") == true) return true;
+    const auto find = [&](std::string_view id) {
+        return std::find_if(models->begin(), models->end(), [&](const Json& model) {
+            const auto name = model.is_string() ? model.get<std::string>() :
+                              model.is_object() ? model.value("name", std::string{}) : std::string{};
+            return name == id || "anthropic/" + name == id;
+        });
+    };
+    if (find(config.model) == models->end()) return false;
+    auto updated = profile;
+    if (!config.chosenModels.empty()) {
+        Json selection = Json::array();
+        for (const auto& model : config.chosenModels) {
+            const auto found = find(model);
+            selection.push_back(found == models->end() ? Json(model) : *found);
+        }
+        updated["inferenceModels"] = std::move(selection);
+    }
+    updated["disableDeploymentModeChooser"] = true;
+    if (updated == profile) return true;
     if (!finalize || readJson(meta).value("appliedId", std::string{}) != active || readJson(path) != profile) return false;
-    profile["disableDeploymentModeChooser"] = true;
-    writeFileAtomic(path, profile.dump(2) + "\n");
+    writeFileAtomic(path, updated.dump(2) + "\n");
     return true;
 }
 
@@ -193,17 +264,44 @@ bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const G
         env->value("ANTHROPIC_AUTH_TOKEN", std::string{}) != config.key ||
         env->value("ANTHROPIC_MODEL", std::string{}) != config.model) return false;
 
+    auto updated = loaded;
+    if (!config.chosenModels.empty()) {
+        auto& picker = updated["modelPicker"];
+        if (picker.is_null()) picker = Json::object();
+        if (!picker.is_object()) throw UserError(L"Claude Code 的模型菜单设置格式有误。");
+        auto& options = picker["options"];
+        if (options.is_null()) options = Json::array();
+        if (!options.is_array()) throw UserError(L"Claude Code 的模型菜单设置格式有误。");
+        const auto source = utf8(L"AI 接入助手");
+        for (auto option = options.begin(); option != options.end();) {
+            if (option->is_object() && option->contains("description") && (*option)["description"] == source) {
+                option = options.erase(option);
+            } else {
+                ++option;
+            }
+        }
+        for (const auto& model : config.chosenModels) {
+            const auto found = std::find_if(options.begin(), options.end(), [&](const Json& option) {
+                return option.is_object() && option.contains("model") && option.at("model") == model;
+            });
+            if (found == options.end()) options.push_back(Json{{"model", model}, {"description", source}});
+        }
+    }
     const auto before = fs::exists(global) ? std::optional(readFile(global, configLimit)) : std::nullopt;
     auto data = before && !trim(*before).empty() ? parseObject(*before) : Json::object();
-    if (data.contains("hasCompletedOnboarding") && data.at("hasCompletedOnboarding") == true) return true;
+    const bool onboarded = data.contains("hasCompletedOnboarding") && data.at("hasCompletedOnboarding") == true;
+    if (onboarded && updated == loaded) return true;
     if (!finalize || readJson(settings) != loaded ||
         (before ? !fs::exists(global) || readFile(global, configLimit) != *before : fs::exists(global))) return false;
-    data["hasCompletedOnboarding"] = true;
-    writeFileAtomic(global, data.dump(2) + "\n");
+    if (!onboarded) {
+        data["hasCompletedOnboarding"] = true;
+        writeFileAtomic(global, data.dump(2) + "\n");
+    }
+    if (updated != loaded) writeFileAtomic(settings, updated.dump(2) + "\n");
     return true;
 }
 
-bool deepSeekMatches(const fs::path& home, const GatewayConfig& config) {
+bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool finalize) {
     const auto patch = home / L"profiles" / L"desktop" / L"cordis.patch.yml";
     if (!fs::exists(patch)) return false;
     const auto scalar = [](std::string_view value) {
@@ -226,27 +324,73 @@ bool deepSeekMatches(const fs::path& home, const GatewayConfig& config) {
         return false;
     };
 
-    // CC Switch emits block-style YAML for the providers it imports.
-    std::istringstream input(readFile(patch, configLimit));
+    // CC Switch emits block-style YAML for the provider and its model sequence.
+    const auto before = readFile(patch, configLimit);
+    std::istringstream input(before);
     std::vector<std::string> lines;
-    for (std::string line; std::getline(input, line);) {
-        if (!trim(line).empty() && !trim(line).starts_with('#')) lines.push_back(std::move(line));
-    }
+    for (std::string line; std::getline(input, line);) lines.push_back(std::move(line));
+    const auto ignored = [&](std::size_t row) { return trim(lines[row]).empty() || trim(lines[row]).starts_with('#'); };
+    const auto indentation = [&](std::size_t row) { return lines[row].find_first_not_of(' '); };
     for (std::size_t index = 0; index < lines.size(); ++index) {
         const auto base = trim(lines[index]);
         if (!base.starts_with("baseURL:") || scalar(base.substr(8)) != config.baseUrl) continue;
-        const auto indent = lines[index].find_first_not_of(' ');
+        const auto indent = indentation(index);
         auto start = index;
-        while (start && lines[start - 1].find_first_not_of(' ') >= indent) --start;
-        bool model = false;
-        bool key = false;
-        for (std::size_t row = start; row < lines.size() && lines[row].find_first_not_of(' ') >= indent; ++row) {
+        while (start && (ignored(start - 1) || indentation(start - 1) >= indent)) --start;
+        auto end = index + 1;
+        while (end < lines.size() && (ignored(end) || indentation(end) >= indent)) ++end;
+        bool key = false, owned = false;
+        std::size_t modelsAt = end;
+        for (auto row = start; row < end; ++row) {
+            if (indentation(row) != indent) continue;
             const auto field = trim(lines[row]);
-            if (field.starts_with("- id:") && scalar(field.substr(5)) == config.model) model = true;
+            if (field == "models:") modelsAt = row;
+            if (field.starts_with("displayName:") && scalar(field.substr(12)) == utf8(L"AI 接入助手")) owned = true;
             if (field.starts_with("apiKey:") && scalar(field.substr(7)) == config.key) key = true;
             if (field.starts_with("apiKeyEnv:") && credentialMatches(scalar(field.substr(10)))) key = true;
-            if (model && key) return true;
         }
+        if (!key || modelsAt == end) continue;
+        auto first = modelsAt + 1;
+        while (first < end && ignored(first)) ++first;
+        if (first == end || !trim(lines[first]).starts_with("- id:")) continue;
+        const auto listIndent = indentation(first);
+        std::vector<std::pair<std::string, std::size_t>> models;
+        auto last = first;
+        for (; last < end; ++last) {
+            if (ignored(last)) continue;
+            const auto field = trim(lines[last]);
+            if (indentation(last) == listIndent && field.starts_with("- id:")) {
+                models.emplace_back(scalar(field.substr(5)), last);
+            } else if (indentation(last) <= listIndent) {
+                break;
+            }
+        }
+        while (last > first && ignored(last - 1)) --last;
+        const auto find = [&](std::string_view name) {
+            return std::find_if(models.begin(), models.end(), [&](const auto& entry) { return entry.first == name; });
+        };
+        if (find(config.model) == models.end()) continue;
+        if (config.chosenModels.empty() || std::equal(config.chosenModels.begin(), config.chosenModels.end(),
+                models.begin(), models.end(), [](const auto& model, const auto& entry) { return model == entry.first; })) return true;
+        if (!finalize || !owned || readFile(patch, configLimit) != before) continue;
+
+        const bool crlf = before.find("\r\n") != before.npos;
+        const std::string spaces(listIndent, ' '), carriage = crlf ? "\r" : "";
+        std::string after;
+        for (std::size_t row = 0; row < first; ++row) after += lines[row] + '\n';
+        for (const auto& model : config.chosenModels) {
+            const auto existing = find(model);
+            if (existing == models.end()) {
+                const auto name = Json(model).dump();
+                after += spaces + "- id: " + name + carriage + '\n' + spaces + "  name: " + name + carriage + '\n';
+            } else {
+                const auto next = std::next(existing) == models.end() ? last : std::next(existing)->second;
+                for (auto row = existing->second; row < next; ++row) after += lines[row] + '\n';
+            }
+        }
+        for (auto row = last; row < lines.size(); ++row) after += lines[row] + '\n';
+        writeFileAtomic(patch, after);
+        return true;
     }
     return false;
 }
@@ -283,19 +427,23 @@ bool codexImportNeedsLoginProtection() {
 bool configurationMatches(Tool tool, const GatewayConfig& config) {
     try {
         switch (tool) {
-        case Tool::Codex: return codexMatches(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config);
+        case Tool::Codex: return codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config, false);
         case Tool::Claude: return claudeDesktopGateway(localAppData(), config, false);
         case Tool::ClaudeCode: return claudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config, false);
-        case Tool::DeepSeek: return deepSeekMatches(homeWithOverride(L"DSH_HOME", L".dsh"), config);
+        case Tool::DeepSeek: return deepSeekGateway(homeWithOverride(L"DSH_HOME", L".dsh"), config, false);
         case Tool::CodeBuddy: {
             const auto path = codeBuddyModels();
             if (!fs::exists(path)) return false;
             const auto json = readJson(path);
             const auto models = json.find("models");
             if (models == json.end() || !models->is_array()) return false;
-            const auto found = findModel(*models, config.model);
-            return found != models->end() && found->value("url", std::string{}) == inferenceUrl(config) &&
-                   found->value("apiKey", std::string{}) == config.key;
+            const auto selection = config.selectedModels();
+            const auto url = inferenceUrl(config);
+            return !selection.empty() && std::all_of(selection.begin(), selection.end(), [&](const std::string& model) {
+                const auto found = findModel(*models, model);
+                return found != models->end() && found->value("url", std::string{}) == url &&
+                       found->value("apiKey", std::string{}) == config.key;
+            });
         }
         case Tool::Switch: return false;
         }
@@ -315,8 +463,10 @@ bool finalizeClaudeCodeGateway(const fs::path& settings, const fs::path& global,
 
 bool finalizeGatewayConfiguration(Tool tool, const GatewayConfig& config) {
     switch (tool) {
+    case Tool::Codex: return codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config, true);
     case Tool::Claude: return finalizeClaudeDesktopGateway(localAppData(), config);
     case Tool::ClaudeCode: return finalizeClaudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config);
+    case Tool::DeepSeek: return deepSeekGateway(homeWithOverride(L"DSH_HOME", L".dsh"), config, true);
     default: return false;
     }
 }
@@ -375,30 +525,31 @@ void applyCodeBuddy(const GatewayConfig& config, const fs::path& models, const f
     auto& list = data["models"];
     if (list.is_null()) list = Json::array();
     if (!list.is_array()) throw UserError(L"现有 CodeBuddy 模型列表格式有误。");
-    const auto position = findModel(list, config.model);
-    if (position != list.end() && std::find_if(std::next(position), list.end(), [&](const Json& model) {
-        const auto id = model.find("id");
-        return id != model.end() && *id == config.model;
-    }) != list.end()) {
-        throw UserError(L"CodeBuddy 已有多个同名模型，请先在 IDE 配置中处理。");
-    }
-    const auto before = position == list.end() ? Json{} : *position;
-    auto newModel = before.is_object() ? before : Json::object();
-    newModel.update(Json{{"id", config.model}, {"name", config.model}, {"vendor", "OpenAI"},
-                         {"url", inferenceUrl(config)}, {"apiKey", config.key}, {"supportsToolCall", true}});
-    if (position == list.end()) list.push_back(newModel);
-    else *position = newModel;
-
-    bool added = false;
-    if (auto visible = data.find("availableModels"); visible != data.end()) {
-        if (!visible->is_array()) throw UserError(L"现有 CodeBuddy 模型筛选格式有误。");
-        if (std::find(visible->begin(), visible->end(), Json(config.model)) == visible->end()) {
-            visible->push_back(config.model);
-            added = true;
+    const auto selection = config.selectedModels();
+    if (selection.empty()) throw UserError(L"请至少选择一个模型。");
+    const auto visible = data.find("availableModels");
+    if (visible != data.end() && !visible->is_array()) throw UserError(L"现有 CodeBuddy 模型筛选格式有误。");
+    auto changes = Json::array();
+    for (const auto& model : selection) {
+        const auto position = findModel(list, model);
+        if (position != list.end() && std::find_if(std::next(position), list.end(), [&](const Json& entry) {
+            const auto id = entry.find("id");
+            return id != entry.end() && *id == model;
+        }) != list.end()) {
+            throw UserError(L"CodeBuddy 已有多个同名模型，请先在 IDE 配置中处理。");
         }
+        const auto before = position == list.end() ? Json{} : *position;
+        auto newModel = before.is_object() ? before : Json::object();
+        newModel.update(Json{{"id", model}, {"name", model}, {"vendor", "OpenAI"},
+                             {"url", inferenceUrl(config)}, {"apiKey", config.key}, {"supportsToolCall", true}});
+        if (position == list.end()) list.push_back(newModel);
+        else *position = newModel;
+
+        const bool added = visible != data.end() && std::find(visible->begin(), visible->end(), Json(model)) == visible->end();
+        if (added) visible->push_back(model);
+        changes.push_back(Json{{"id", model}, {"before", before}, {"after", newModel}, {"added_available", added}});
     }
-    const Json record{{"id", config.model}, {"before", before}, {"after", newModel},
-                      {"had_models", hadList}, {"added_available", added}};
+    const Json record{{"changes", std::move(changes)}, {"had_models", hadList}};
     writeRecord(storage, record);
     try {
         writeFileAtomic(models, data.dump(2) + "\n");

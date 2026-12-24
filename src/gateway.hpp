@@ -3,6 +3,8 @@
 #include "network.hpp"
 
 #include <optional>
+#include <span>
+#include <vector>
 
 namespace ai {
 
@@ -14,14 +16,21 @@ struct GatewayConfig {
     std::string auth;
     std::int64_t expiresAt = 0;
     std::string issuedApi;
+    std::vector<std::string> availableModels;
+    std::vector<std::string> chosenModels;
 
     bool expired() const;
     const std::string& apiAddress() const { return issuedApi.empty() ? baseUrl : issuedApi; }
+    std::span<const std::string> selectedModels() const {
+        if (!chosenModels.empty()) return chosenModels;
+        if (model.empty()) return {};
+        return {&model, 1};
+    }
 };
 
 GatewayConfig parseGatewayConfig(Tool tool, std::string_view body);
 GatewayConfig parseToolHubConfig(Tool tool, std::string_view body);
-std::string selectToolHubModel(Tool tool, std::string_view body);
+std::vector<std::string> listToolHubModels(Tool tool, std::string_view body);
 bool isClaudeDesktopModel(std::string_view model);
 GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode);
 void saveConfiguration(Tool tool, const GatewayConfig& config, const fs::path& directory);
