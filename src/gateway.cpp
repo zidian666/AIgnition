@@ -6,12 +6,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 namespace ai {
 namespace {
 
 using Json = nlohmann::json;
 constexpr auto limit = 1024 * 1024;
+constexpr wchar_t toolHubActivation[] = L"https://mail.zidian6666.xyz:8090/api/v1/activate";
+constexpr wchar_t jsonHeaders[] = L"Content-Type: application/json\r\nAccept: application/json\r\n";
 
 std::string trim(std::string_view value) {
     const auto first = value.find_first_not_of(" \t\r\n");
@@ -22,6 +25,10 @@ std::string trim(std::string_view value) {
 bool safeToken(std::string_view value, std::size_t max) {
     return !value.empty() && value.size() <= max && std::all_of(value.begin(), value.end(),
         [](unsigned char c) { return c >= 0x21 && c <= 0x7e; });
+}
+
+bool safeModel(std::string_view value) {
+    return safeToken(value, 256) && value.find(',') == value.npos;
 }
 
 bool allowedProtocol(Tool tool, std::string_view protocol) {
@@ -64,6 +71,41 @@ std::string normalizeBaseUrl(std::string value, std::string_view protocol) {
     return value;
 }
 
+std::int64_t toolHubExpiry(std::string_view stamp) {
+    using namespace std::chrono;
+    const auto invalid = [] { return UserError(L"服务返回的失效时间无效。"); };
+    const auto digits = [&](std::size_t offset, std::size_t count) {
+        const auto part = stamp.substr(offset, count);
+        if (part.size() != count || part.find_first_not_of("0123456789") != part.npos) throw invalid();
+        int result = 0;
+        for (const auto digit : part) result = result * 10 + (digit - '0');
+        return result;
+    };
+    if (stamp.size() < 20 || stamp[4] != '-' || stamp[7] != '-' || stamp[10] != 'T' ||
+        stamp[13] != ':' || stamp[16] != ':') throw invalid();
+    const auto date = year(digits(0, 4)) / month(digits(5, 2)) / day(digits(8, 2));
+    const auto hour = digits(11, 2), minute = digits(14, 2), second = digits(17, 2);
+    if (!date.ok() || hour > 23 || minute > 59 || second > 59) throw invalid();
+    std::size_t zone = 19;
+    if (stamp[zone] == '.') {
+        zone = stamp.find_first_not_of("0123456789", zone + 1);
+        if (zone == stamp.npos || zone == 20) throw invalid();
+    }
+    auto utc = sys_seconds(sys_days(date)) + hours(hour) + minutes(minute) + seconds(second);
+    if (stamp.substr(zone) != "Z") {
+        if (stamp.size() != zone + 6 || (stamp[zone] != '+' && stamp[zone] != '-') || stamp[zone + 3] != ':') {
+            throw invalid();
+        }
+        const auto zoneHour = digits(zone + 1, 2), zoneMinute = digits(zone + 4, 2);
+        if (zoneHour > 23 || zoneMinute > 59) throw invalid();
+        const auto offset = hours(zoneHour) + minutes(zoneMinute);
+        utc += stamp[zone] == '+' ? -offset : offset;
+    }
+    const auto expiry = utc.time_since_epoch().count();
+    if (expiry <= 0) throw invalid();
+    return expiry;
+}
+
 void checkStatus(DWORD status, bool exchange) {
     if (status >= 200 && status < 300) return;
     if (status == 401 || status == 403 || (exchange && status == 410)) {
@@ -78,6 +120,22 @@ void checkStatus(DWORD status, bool exchange) {
     throw UserError(L"服务请求失败（HTTP " + std::to_wstring(status) + L"）。");
 }
 
+void checkToolHubActivation(DWORD status) {
+    if (status == 400) throw UserError(L"激活码格式有误，请核对后重试。");
+    if (status == 404) throw UserError(L"激活码不存在、已过期或已停用。");
+    if (status == 503) throw UserError(L"ToolHub 暂未配置 API 地址，请联系服务提供方。");
+    checkStatus(status, true);
+}
+
+std::wstring activationOverride() {
+    if (const auto value = environment(L"AI_ACCESS_ACTIVATION_URL"); !value.empty()) return value;
+    const auto file = modulePath().parent_path() / L"activation-endpoint.txt";
+    if (!fs::exists(file)) return {};
+    auto content = readFile(file, 8192);
+    if (content.starts_with("\xef\xbb\xbf")) content.erase(0, 3);
+    return wide(trim(content));
+}
+
 } // namespace
 
 bool GatewayConfig::expired() const {
@@ -86,13 +144,9 @@ bool GatewayConfig::expired() const {
     return expiresAt != 0 && expiresAt <= now;
 }
 
-std::wstring activationEndpoint() {
-    if (const auto value = environment(L"AI_ACCESS_ACTIVATION_URL"); !value.empty()) return value;
-    const auto file = modulePath().parent_path() / L"activation-endpoint.txt";
-    if (!fs::exists(file)) return {};
-    auto content = readFile(file, 8192);
-    if (content.starts_with("\xef\xbb\xbf")) content.erase(0, 3);
-    return wide(trim(content));
+bool isClaudeDesktopModel(std::string_view model) {
+    if (model.starts_with("anthropic/")) model.remove_prefix(10);
+    return model.starts_with("claude-sonnet-") || model.starts_with("claude-opus-") || model.starts_with("claude-haiku-");
 }
 
 GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
@@ -103,8 +157,9 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
     config.key = getString(json, "api_key");
     config.model = getString(json, "model");
     config.auth = getString(json, "auth", "bearer");
+    config.issuedApi = getString(json, "issued_api");
     if (!allowedProtocol(tool, config.protocol)) throw UserError(L"当前桌面工具不支持服务返回的接口协议。");
-    if (!safeToken(config.key, 4096) || !safeToken(config.model, 256) || config.model.find(',') != config.model.npos) {
+    if (!safeToken(config.key, 4096) || (!safeModel(config.model) && !(config.model.empty() && !config.issuedApi.empty()))) {
         throw UserError(L"服务返回的 API Key 或模型名无效。");
     }
     if (config.auth != "bearer" && !(config.protocol == "anthropic" && config.auth == "x-api-key")) {
@@ -115,6 +170,9 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
     }
     config.baseUrl = getString(json, "base_url");
     if (!isDemoGateway(config)) config.baseUrl = normalizeBaseUrl(std::move(config.baseUrl), config.protocol);
+    if (!config.issuedApi.empty() && normalizeBaseUrl(config.issuedApi, config.protocol) != config.baseUrl) {
+        throw UserError(L"服务返回的 API 地址无效。");
+    }
     if (const auto expiry = json.find("expires_at"); expiry != json.end() && !expiry->is_null()) {
         if (!expiry->is_number_integer()) throw UserError(L"服务返回的失效时间无效。");
         config.expiresAt = expiry->get<std::int64_t>();
@@ -123,19 +181,65 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
     return config;
 }
 
+GatewayConfig parseToolHubConfig(Tool tool, std::string_view body) {
+    const auto json = Json::parse(body, nullptr, false);
+    if (!json.is_object()) throw UserError(L"服务返回的配置格式不正确。");
+    GatewayConfig config;
+    switch (tool) {
+    case Tool::Codex: config.protocol = "openai_responses"; break;
+    case Tool::Claude:
+    case Tool::ClaudeCode: config.protocol = "anthropic"; break;
+    case Tool::DeepSeek:
+    case Tool::CodeBuddy: config.protocol = "openai_chat"; break;
+    default: throw UserError(L"当前工具不支持激活配置。");
+    }
+    config.key = getString(json, "key");
+    if (!safeToken(config.key, 4096)) throw UserError(L"服务返回的 API Key 无效。");
+    config.issuedApi = getString(json, "api");
+    config.baseUrl = normalizeBaseUrl(config.issuedApi, config.protocol);
+    config.auth = "bearer";
+    config.expiresAt = toolHubExpiry(getString(json, "expires_at"));
+    return config;
+}
+
+std::string selectToolHubModel(Tool tool, std::string_view body) {
+    const auto json = Json::parse(body, nullptr, false);
+    if (!json.is_object() || !json.contains("data") || !json["data"].is_array()) return {};
+    for (const auto& entry : json["data"]) {
+        if (!entry.is_object() || !entry.contains("id") || !entry["id"].is_string()) continue;
+        const auto& model = entry["id"].get_ref<const std::string&>();
+        if (safeModel(model) && (tool != Tool::Claude || isClaudeDesktopModel(model))) return model;
+    }
+    return {};
+}
+
 GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode) {
     auto code = trim(utf8(activationCode));
     if (code.empty()) throw UserError(L"请输入激活码。");
     if (code.size() > 2048) throw UserError(L"激活码过长。");
-    const auto endpoint = activationEndpoint();
-    const auto request = Json{{"activation_code", code}, {"tool", toolInfo(tool).id}, {"client_version", "0.1.0"}}.dump();
+    const auto endpoint = activationOverride();
+    const bool demo = endpoint.empty() && code == "AI-DEMO-2026";
+    const bool toolHub = endpoint.empty() && !demo;
+    const auto request = toolHub ? Json{{"code", code}}.dump() :
+        Json{{"activation_code", code}, {"tool", toolInfo(tool).id}, {"client_version", "0.1.0"}}.dump();
     SecureZeroMemory(code.data(), code.size());
-    constexpr wchar_t headers[] = L"Content-Type: application/json\r\nAccept: application/json\r\n";
-    const auto response = endpoint.empty() ? demoRequest(L"/activate", headers, request) :
-                                             httpsRequest(L"POST", endpoint, headers, request, limit);
-    checkStatus(response.status, true);
-    auto config = parseGatewayConfig(tool, response.body);
+    const auto response = demo ? demoRequest(L"/activate", jsonHeaders, request) :
+        httpsRequest(L"POST", toolHub ? toolHubActivation : endpoint.c_str(), jsonHeaders, request, limit);
+    if (toolHub) checkToolHubActivation(response.status);
+    else checkStatus(response.status, true);
+    auto config = toolHub ? parseToolHubConfig(tool, response.body) : parseGatewayConfig(tool, response.body);
     if (config.expired()) throw UserError(L"服务返回的 API Key 已到期。");
+    if (toolHub) {
+        const auto base = normalizeBaseUrl(config.issuedApi, "openai_chat");
+        auto headers = L"Accept: application/json\r\nAuthorization: Bearer " + wide(config.key) + L"\r\n";
+        if (config.protocol == "anthropic") headers += L"anthropic-version: 2023-06-01\r\n";
+        try {
+            const auto models = httpsRequest(L"GET", wide(base + "/models"), headers, {}, limit);
+            if (models.status == 200) config.model = selectToolHubModel(tool, models.body);
+        } catch (const UserError&) {
+            // A failed model lookup must not discard successfully issued credentials.
+        }
+    }
     return config;
 }
 
@@ -181,6 +285,7 @@ std::string unprotect(std::string_view encryptedHex) {
 void saveConfiguration(Tool tool, const GatewayConfig& config, const fs::path& directory) {
     Json json{{"base_url", config.baseUrl}, {"protocol", config.protocol}, {"model", config.model},
               {"auth", config.auth}, {"protected_api_key", protect(config.key)}};
+    if (!config.issuedApi.empty()) json["issued_api"] = config.issuedApi;
     if (config.expiresAt) json["expires_at"] = config.expiresAt;
     writeFileAtomic(configPath(tool, directory), json.dump(2) + "\n");
 }
@@ -195,7 +300,7 @@ std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& direct
 }
 
 std::wstring gatewayClipboardText(const GatewayConfig& config) {
-    return L"API 地址: " + wide(config.baseUrl) + L"\r\nAPI Key: " + wide(config.key);
+    return L"API 地址: " + wide(config.apiAddress()) + L"\r\nAPI Key: " + wide(config.key);
 }
 
 std::string inferenceUrl(const GatewayConfig& config) {
@@ -206,6 +311,7 @@ std::string inferenceUrl(const GatewayConfig& config) {
 
 void testConnection(const GatewayConfig& config) {
     if (config.expired()) throw UserError(L"API Key 已到期，请重新获取。");
+    if (config.model.empty()) throw UserError(L"当前 API 没有返回可用于该工具的模型。");
     const bool responses = config.protocol == "openai_responses";
     Json body{{"model", config.model}, {"stream", false}};
     std::wstring headers = L"Accept: application/json\r\nContent-Type: application/json\r\n";

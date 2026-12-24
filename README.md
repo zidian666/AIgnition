@@ -18,7 +18,7 @@ ctest --test-dir build --output-on-failure
 ## 使用流程
 
 1. 选择工具。已安装的应用会显示版本和路径。检测不到时，可以安装，或通过「查看路径」选择已安装的程序。支持选目录的安装器默认使用盘符最大的可写本地固定盘，空间不足时回退到当前用户的本地应用数据目录。
-2. 需要 CC Switch 的工具会显示该管理工具的安装状态和导入能力。助手可以下载已校验的便携版。Codex 的安装由 Microsoft Store 完成。Claude 的官方安装器有系统授权步骤，直链不可用时尝试官方列出的 Microsoft Store 入口。DeepSeek 和 CodeBuddy 会打开各自的安装向导并传入所选目录。
+2. 需要 CC Switch 的工具会显示该管理工具的安装状态和导入能力。助手可以从项目官方发布页下载已校验的便携版。Codex 可通过 ToolHub 下载离线 MSIX 和许可证并使用 Windows 管理员权限预配，也可选择 Microsoft Store。Claude Desktop 优先使用 ToolHub 的 MSIX。DeepSeek 和 CodeBuddy 会打开各自的安装向导并传入所选目录。
 3. 输入激活码并点击「获取 API 配置」。获取有效配置后，「复制API/KEY」可将 API 地址和 API Key 一起复制到剪贴板。点击下方的「配置」后，Codex、Claude Desktop、Claude Code 和 DeepSeek 通过 CC Switch 的供应商导入确认框应用配置，CodeBuddy IDE 则更新用户级 `models.json`。DeepSeek 和 CodeBuddy 首次应用后，在桌面应用的模型菜单里选择新模型。
 4. 「测试连接」使用获取的协议、模型和 Key 发出一次最小推理请求，可能产生少量用量。「启动」打开对应的桌面应用。最终验证时，在桌面应用内另发一次请求，并在网关日志确认它走的是所配置的路由。
 
@@ -30,13 +30,17 @@ CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他�
 
 Claude Code 使用 Anthropic 签名的 Windows x64 可执行文件，支持选择安装目录。通过 CC Switch 应用网关后，助手核对 CLI 用户设置，再在 `~/.claude.json` 中合并 `"hasCompletedOnboarding": true`。启动时选择项目目录，助手会在新终端打开 Claude Code。
 
-安装包下载和商店入口检测都使用 WinHTTP 直连。Claude Code 官方直链不可达时，尝试 npm 官方仓库和 npmmirror 镜像。助手用 Windows 自带的 tar 提取可执行文件，并检查 Anthropic 的数字签名。所有下载渠道不可达时，界面显示「普通网络不能下载」。商店页面可达代表入口可打开，实际安装结果以 Windows 商店为准。
+安装包下载和商店入口检测使用 WinHTTP 直连。ToolHub 下载接口按工具和 x64 架构返回安装包，Codex 许可证使用 `arch=all`。助手核对 ToolHub 返回的 SHA-256，并验证发布者、Windows 包标识或已知发布哈希。镜像不可用时，助手尝试原有官方渠道。Claude Code 官方直链不可达时也会尝试 npm 官方仓库和 npmmirror。所有下载渠道不可达时，界面显示「普通网络不能下载」。选择离线预配 Codex 时，Windows 可能要在重新登录后才注册应用。「卸载」移除当前 Windows 用户的应用。
 
 ## 激活接口
 
-未设置激活接口时，助手内置的 HTTP 服务提供本机演示。输入激活码 `AI-DEMO-2026`，服务按当前工具返回演示 API 地址、Key、协议和模型。「测试连接」会请求本机网关并收到固定的演示响应。服务仅监听 `127.0.0.1:17487`，由助手启动并随助手退出。
+默认使用 [ToolHub 的激活查询与下载接口](https://zidian6666.xyz:8090/api-docs.html)。助手向 `https://mail.zidian6666.xyz:8090/api/v1/activate` 发起 HTTPS `POST`，JSON 请求体使用 `code` 字段。接口返回 `api`、`key` 和 RFC 3339 格式的 `expires_at`。助手保留原始 API 地址供显示和复制，并从网关查询模型列表。模型列表不可用或未列出当前工具可用的模型时，仍可获取和复制 API/KEY。「测试连接」可以验证所用协议和模型是否实际可用。
 
-把完整 HTTPS 接口地址写入 EXE 同目录的 UTF-8 `activation-endpoint.txt`，也可以通过环境变量 `AI_ACCESS_ACTIVATION_URL` 提供。环境变量优先。接口地址应是最终地址，激活和推理请求都会校验 TLS 证书。
+使用 `AI-DEMO-2026` 激活码仍可运行本机演示。服务按当前工具返回演示 API 地址、Key、协议和模型，仅监听 `127.0.0.1:17487`，并随助手退出。
+
+### 自定义激活接口
+
+如需接入原有定制接口，可把完整 HTTPS 接口地址写入 EXE 同目录的 UTF-8 `activation-endpoint.txt`，或通过优先级更高的环境变量 `AI_ACCESS_ACTIVATION_URL` 提供。接口地址应是最终地址，激活和推理请求都会校验 TLS 证书。
 
 助手发送 `POST` 请求，使用 `Content-Type: application/json`。
 

@@ -13,12 +13,16 @@ struct GatewayConfig {
     std::string model;
     std::string auth;
     std::int64_t expiresAt = 0;
+    std::string issuedApi;
 
     bool expired() const;
+    const std::string& apiAddress() const { return issuedApi.empty() ? baseUrl : issuedApi; }
 };
 
-std::wstring activationEndpoint();
 GatewayConfig parseGatewayConfig(Tool tool, std::string_view body);
+GatewayConfig parseToolHubConfig(Tool tool, std::string_view body);
+std::string selectToolHubModel(Tool tool, std::string_view body);
+bool isClaudeDesktopModel(std::string_view model);
 GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode);
 void saveConfiguration(Tool tool, const GatewayConfig& config, const fs::path& directory);
 std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& directory);

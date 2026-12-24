@@ -331,13 +331,10 @@ Installation detectExecutable(Tool tool, const fs::path& file) {
 Installation detectInstallation(Tool tool, const fs::path& preferred) {
     if (auto result = detectExecutable(tool, preferred)) return result;
     if (auto result = inFolder(tool, preferred)) return result;
-    if (tool == Tool::Codex) {
-        if (auto result = fromPackage(L"OpenAI.Codex_2p2nqsd0c76g0")) return result;
-        if (auto result = fromPackage(L"OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0")) return result;
-    }
-    if (tool == Tool::Claude) {
-        if (auto result = fromPackage(L"AnthropicPBC.Claude_fnn82j28hfe8t")) return result;
-        if (auto result = fromPackage(L"Claude_pzs8sxrjxfjjc")) return result;
+    for (const auto family : storePackageFamilies(tool)) {
+        if (family) {
+            if (auto result = fromPackage(family)) return result;
+        }
     }
     if (tool == Tool::Switch) {
         if (auto result = detectExecutable(tool, protocolHandler())) {
@@ -385,6 +382,12 @@ Installation detectInstallation(Tool tool, const fs::path& preferred) {
     if (toolInfo(tool).configurablePath) {
         return inFolder(tool, defaultInstallPath(tool));
     }
+    return {};
+}
+
+std::array<const wchar_t*, 2> storePackageFamilies(Tool tool) {
+    if (tool == Tool::Codex) return {L"OpenAI.Codex_2p2nqsd0c76g0", L"OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0"};
+    if (tool == Tool::Claude) return {L"AnthropicPBC.Claude_fnn82j28hfe8t", L"Claude_pzs8sxrjxfjjc"};
     return {};
 }
 

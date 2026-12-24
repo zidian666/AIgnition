@@ -328,6 +328,35 @@ void testDemoService(const fs::path& folder) {
     }
 }
 
+void testToolHubContract(const fs::path& folder) {
+    const auto response = R"({"api":"https://gateway.invalid/v1","key":"example-key","expires_at":"2030-01-01T02:30:00.125+02:30"})";
+    const auto codex = parseToolHubConfig(Tool::Codex, response);
+    const auto claude = parseToolHubConfig(Tool::Claude, response);
+    require(codex.protocol == "openai_responses" && codex.expiresAt == 1893456000 && codex.model.empty(),
+            "ToolHub response should provide credentials without assuming a model");
+    require(claude.baseUrl == "https://gateway.invalid" && claude.apiAddress() == "https://gateway.invalid/v1",
+            "Claude should normalize its request base while preserving the issued API address");
+    require(gatewayClipboardText(claude) == L"API 地址: https://gateway.invalid/v1\r\nAPI Key: example-key",
+            "Clipboard should use the issued ToolHub address");
+    saveConfiguration(Tool::Claude, claude, folder);
+    const auto stored = loadConfiguration(Tool::Claude, folder);
+    require(stored && stored->model.empty() && stored->issuedApi == claude.issuedApi && stored->key == claude.key,
+            "ToolHub credentials without a model should survive DPAPI storage");
+
+    const auto models = R"({"data":[{"id":"bad model"},{"id":"hy3"},{"id":"claude-sonnet-test"}]})";
+    require(selectToolHubModel(Tool::Codex, models) == "hy3", "ToolHub should select an actual listed model");
+    require(selectToolHubModel(Tool::Claude, models) == "claude-sonnet-test" &&
+            selectToolHubModel(Tool::Claude, R"({"data":[{"id":"hy3"}]})").empty(),
+            "Claude Desktop should select a recognized model name");
+    require(selectToolHubModel(Tool::Codex, R"({"error":"unavailable"})").empty(), "Missing model list was accepted");
+    rejects([] { parseToolHubConfig(Tool::Codex,
+                   R"({"api":"https://gateway.invalid","key":"example-key","expires_at":"2030-02-30T00:00:00Z"})"); },
+            "Invalid RFC 3339 date was accepted");
+    rejects([] { parseToolHubConfig(Tool::Codex,
+                   R"({"api":"http://gateway.invalid","key":"example-key","expires_at":"2030-01-01T00:00:00Z"})"); },
+            "ToolHub returned an insecure API address");
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +372,7 @@ int main() {
         testUninstallRoutes(folder.path);
         testCodeBuddyInstallation(folder.path);
         testDemoService(folder.path / L"demo-credentials");
+        testToolHubContract(folder.path / L"toolhub-credentials");
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {

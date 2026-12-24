@@ -1,21 +1,26 @@
 #include "installer.hpp"
 
+#include <appmodel.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <softpub.h>
 #include <wincrypt.h>
 #include <wintrust.h>
+#include <xmllite.h>
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <memory>
 
 namespace ai {
 namespace {
 
 constexpr std::uint64_t MiB = 1024 * 1024;
+constexpr wchar_t toolHubDownload[] = L"https://mail.zidian6666.xyz:8090/api/v1/download?tool=";
 constexpr wchar_t codeBuddyUrl[] =
     L"https://download.codebuddy.cn/aiide/win32-x64-user/WorkBuddyCode-win32-x64-user-5.1.0.46905490-03118aa3-cn.exe";
 constexpr auto codeBuddyHash = "20bfe2551c933121ad6ab30a24ba906e5b028f07801b1fefd587994345d77654";
@@ -76,7 +81,7 @@ void verifySha256(const fs::path& file, std::string_view expected) {
     if (result != expected) throw UserError(L"安装包校验失败，下载内容与发布记录不一致。");
 }
 
-bool signedBy(const fs::path& path, std::wstring_view publisher) {
+bool signedBy(const fs::path& path, std::wstring_view publisher = {}) {
     WINTRUST_FILE_INFO file{};
     file.cbStruct = sizeof(file);
     file.pcwszFilePath = path.c_str();
@@ -95,7 +100,9 @@ bool signedBy(const fs::path& path, std::wstring_view publisher) {
         const auto data = WTHelperProvDataFromStateData(trust.hWVTStateData);
         const auto signer = data ? WTHelperGetProvSignerFromChain(data, 0, FALSE, 0) : nullptr;
         const auto cert = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
-        if (cert && cert->pCert) {
+        if (publisher.empty()) {
+            matches = true;
+        } else if (cert && cert->pCert) {
             wchar_t name[512]{};
             CertGetNameStringW(cert->pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name, std::size(name));
             matches = name == publisher;
@@ -106,11 +113,12 @@ bool signedBy(const fs::path& path, std::wstring_view publisher) {
     return matches;
 }
 
-DWORD runAndWait(const fs::path& file, const std::wstring& arguments, bool visible) {
+DWORD runAndWait(const fs::path& file, const std::wstring& arguments, bool visible, HWND adminOwner = nullptr) {
     SHELLEXECUTEINFOW shell{};
     shell.cbSize = sizeof(shell);
     shell.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    shell.lpVerb = L"open";
+    shell.hwnd = adminOwner;
+    shell.lpVerb = adminOwner ? L"runas" : L"open";
     shell.lpFile = file.c_str();
     shell.lpParameters = arguments.empty() ? nullptr : arguments.c_str();
     const auto parent = file.parent_path();
@@ -149,10 +157,80 @@ void checkClaudeCodeVersion(std::string_view version) {
     }
 }
 
-fs::path systemTar() {
+fs::path systemTool(const wchar_t* name) {
     wchar_t system[MAX_PATH]{};
     if (!GetSystemDirectoryW(system, std::size(system))) throw UserError(L"无法定位 Windows 系统工具。");
-    return fs::path(system) / L"tar.exe";
+    return fs::path(system) / name;
+}
+
+std::optional<DownloadInfo> downloadToolHub(std::wstring_view product, std::wstring_view variant, const fs::path& file,
+                                            std::uint64_t limit, const std::function<void(InstallStage)>& report) {
+    const auto url = toolHubDownload + std::wstring(product) + L"&" + std::wstring(variant);
+    DownloadInfo info;
+    try {
+        downloadFile(url, file, limit, &info);
+    } catch (const DownloadError&) {
+        return std::nullopt;
+    }
+    report(InstallStage::Checking);
+    if (info.sha256.size() != 64 || info.sha256.find_first_not_of("0123456789abcdefABCDEF") != info.sha256.npos) {
+        throw UserError(L"ToolHub 未返回有效的安装包 SHA-256 校验值。");
+    }
+    for (auto& digit : info.sha256) {
+        if (digit >= 'A' && digit <= 'F') digit += 'a' - 'A';
+    }
+    verifySha256(file, info.sha256);
+    return info;
+}
+
+void verifyMsixIdentity(Tool tool, const fs::path& package) {
+    if (!signedBy(package)) throw UserError(L"无法验证 MSIX 安装包的数字签名。");
+    const auto fail = [] { throw UserError(L"MSIX 安装包与所选工具的 Windows 包标识不符。"); };
+    const TempDirectory extracted(package.parent_path());
+    const auto arguments = L"-xf \"" + package.wstring() + L"\" -C \"" + extracted.path.wstring() + L"\" AppxManifest.xml";
+    if (runAndWait(systemTool(L"tar.exe"), arguments, false) != 0) fail();
+    const auto manifest = extracted.path / L"AppxManifest.xml";
+    if (!fs::is_regular_file(fs::symlink_status(manifest)) || fs::file_size(manifest) > MiB) fail();
+
+    const auto release = [](IUnknown* object) { object->Release(); };
+    IStream* stream = nullptr;
+    if (FAILED(SHCreateStreamOnFileEx(manifest.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &stream))) fail();
+    const std::unique_ptr<IStream, decltype(release)> input(stream, release);
+    IXmlReader* reader = nullptr;
+    if (FAILED(CreateXmlReader(IID_PPV_ARGS(&reader), nullptr))) fail();
+    const std::unique_ptr<IXmlReader, decltype(release)> xml(reader, release);
+    if (FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) ||
+        FAILED(reader->SetInput(stream))) fail();
+
+    const auto attribute = [&](const wchar_t* name) -> std::wstring {
+        const wchar_t* value = nullptr;
+        UINT length = 0;
+        if (reader->MoveToAttributeByName(name, nullptr) != S_OK || FAILED(reader->GetValue(&value, &length))) fail();
+        std::wstring result(value, length);
+        if (reader->MoveToElement() != S_OK) fail();
+        return result;
+    };
+    XmlNodeType node{};
+    while (reader->Read(&node) == S_OK) {
+        if (node != XmlNodeType_Element) continue;
+        const wchar_t* element = nullptr;
+        UINT depth = 0, length = 0;
+        if (FAILED(reader->GetDepth(&depth)) || FAILED(reader->GetLocalName(&element, &length))) fail();
+        if (depth != 1 || std::wstring_view(element, length) != L"Identity") continue;
+        auto name = attribute(L"Name"), publisher = attribute(L"Publisher");
+        if (attribute(L"ProcessorArchitecture") != L"x64") fail();
+        PACKAGE_ID id{};
+        id.name = name.data();
+        id.publisher = publisher.data();
+        wchar_t family[256]{};
+        UINT32 size = std::size(family);
+        if (PackageFamilyNameFromId(&id, &size, family) != ERROR_SUCCESS) fail();
+        for (const auto expected : storePackageFamilies(tool)) {
+            if (expected && CompareStringOrdinal(family, -1, expected, -1, TRUE) == CSTR_EQUAL) return;
+        }
+        break;
+    }
+    fail();
 }
 
 std::string downloadClaudeCode(std::wstring_view repository, const fs::path& staging) {
@@ -185,7 +263,7 @@ std::string downloadClaudeCodePackage(std::wstring_view registry, const fs::path
     report(InstallStage::Unpacking);
     const auto args = L"-xf \"" + archive.wstring() + L"\" -C \"" + staging.wstring() +
                       L"\" --strip-components 1 package/claude.exe";
-    if (runAndWait(systemTar(), args, false) != 0) {
+    if (runAndWait(systemTool(L"tar.exe"), args, false) != 0) {
         throw UserError(L"无法解压 Claude Code 安装包。");
     }
     return version;
@@ -208,9 +286,10 @@ std::string fetchClaudeCode(const fs::path& staging, const std::function<void(In
 
 InstallResult installClaudeCode(const fs::path& destination, const std::function<void(InstallStage)>& report) {
     const TempDirectory staging(destination.parent_path());
-    const auto version = fetchClaudeCode(staging.path, report);
-    report(InstallStage::Checking);
     const auto binary = staging.path / L"claude.exe";
+    const auto mirror = downloadToolHub(L"claude-code", L"arch=x64&format=exe", binary, 512 * MiB, report);
+    const auto version = mirror ? mirror->version : wide(fetchClaudeCode(staging.path, report));
+    report(InstallStage::Checking);
     if (!fs::is_regular_file(fs::symlink_status(binary)) || !signedBy(binary, L"Anthropic, PBC") ||
         !detectExecutable(Tool::ClaudeCode, binary)) {
         throw UserError(L"无法验证 Claude Code 可执行文件的发布者或格式。");
@@ -223,7 +302,7 @@ InstallResult installClaudeCode(const fs::path& destination, const std::function
         throw UserError(L"无法保存 Claude Code，请检查安装目录。");
     }
     auto installation = detectExecutable(Tool::ClaudeCode, executable);
-    if (installation && installation.version.empty()) installation.version = wide(version);
+    if (installation && installation.version.empty()) installation.version = version;
     return {false, std::move(installation), {}};
 }
 
@@ -232,7 +311,7 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination) {
     const TempDirectory staging(destination.parent_path());
     const auto args = L"-xf \"" + archive.wstring() + L"\" -C \"" + staging.path.wstring() +
                       L"\" cc-switch.exe portable.ini";
-    if (runAndWait(systemTar(), args, false) != 0 || !detectExecutable(Tool::Switch, staging.path / L"cc-switch.exe") ||
+    if (runAndWait(systemTool(L"tar.exe"), args, false) != 0 || !detectExecutable(Tool::Switch, staging.path / L"cc-switch.exe") ||
         !fs::is_regular_file(staging.path / L"portable.ini")) {
         throw UserError(L"无法解压官方 CC Switch 便携包。");
     }
@@ -254,19 +333,43 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination) {
     }
 }
 
+InstallResult openCodexStore() {
+    if (!directEndpointReachable(codexStorePage)) {
+        throw DownloadError(L"普通网络不能下载。Microsoft Store 的 ChatGPT 页面无法直连。");
+    }
+    if (!openShell(L"ms-windows-store://pdp/?productid=9PLM9XGG6VKS") && !openShell(codexStorePage)) {
+        throw UserError(L"无法打开 ChatGPT 的 Microsoft Store 页面。");
+    }
+    return {true, {}, L"请在 Microsoft Store 中完成安装。"};
+}
+
+InstallResult installCodexOffline(HWND owner, const std::function<void(InstallStage)>& report) {
+    const TempDirectory work(appDataDirectory() / L"Downloads");
+    const auto package = work.path / L"ChatGPT.msix";
+    const auto license = work.path / L"ChatGPT-License.xml";
+    if (!downloadToolHub(L"codex-desktop", L"arch=all&format=xml", license, MiB, [](InstallStage) {}) ||
+        !downloadToolHub(L"codex-desktop", L"arch=x64&format=msix", package, 1500 * MiB, report)) {
+        return openCodexStore();
+    }
+    verifyMsixIdentity(Tool::Codex, package);
+    report(InstallStage::Deploying);
+    const auto args = L"/Online /Add-ProvisionedAppxPackage /PackagePath:\"" + package.wstring() +
+        L"\" /LicensePath:\"" + license.wstring() + L"\" /Region:all /NoRestart";
+    const auto code = runAndWait(systemTool(L"dism.exe"), args, false, owner);
+    if (code != ERROR_SUCCESS && code != ERROR_SUCCESS_REBOOT_REQUIRED) {
+        throw UserError(L"Codex 离线安装失败（DISM 错误 " + std::to_wstring(code) + L"）。");
+    }
+    auto installation = detectInstallation(Tool::Codex, {});
+    return {false, std::move(installation), code == ERROR_SUCCESS_REBOOT_REQUIRED ?
+        L"Codex 已预配，请重启 Windows 完成安装。" : L"Codex 已预配，请注销并重新登录 Windows 完成安装。"};
+}
+
 } // namespace
 
-InstallResult installDesktopTool(Tool tool, const fs::path& destination,
+InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex,
                                  const std::function<void(InstallStage)>& report) {
     if (tool == Tool::Codex) {
-        if (!directEndpointReachable(codexStorePage)) {
-            throw DownloadError(L"普通网络不能下载。Microsoft Store 的 ChatGPT 页面无法直连。");
-        }
-        if (!openShell(L"ms-windows-store://pdp/?productid=9PLM9XGG6VKS") &&
-            !openShell(codexStorePage)) {
-            throw UserError(L"无法打开 ChatGPT 的 Microsoft Store 页面。");
-        }
-        return {true, {}, L"请在 Microsoft Store 中完成安装。"};
+        return offlineCodex ? installCodexOffline(owner, report) : openCodexStore();
     }
 
     if (toolInfo(tool).configurablePath) requireEmptyDirectory(destination, tool);
@@ -287,33 +390,54 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination,
     const auto installer = work.path / L"Setup.exe";
     std::wstring parameters;
     switch (tool) {
-    case Tool::Claude:
+    case Tool::Claude: {
+        const auto package = work.path / L"Claude.msix";
+        DWORD deploymentError = 0;
+        if (downloadToolHub(L"claude-desktop", L"arch=x64&format=msix", package, 650 * MiB, report)) {
+            verifyMsixIdentity(tool, package);
+            report(InstallStage::Deploying);
+            deploymentError = installStorePackage(package);
+            if (deploymentError == ERROR_CANCELLED) throw UserError(L"已取消安装。");
+            if (deploymentError == ERROR_SUCCESS) return {false, detectInstallation(tool, {}), {}};
+            report(InstallStage::Downloading);
+        }
         try {
             downloadFile(L"https://claude.ai/api/desktop/win32/x64/setup/latest/redirect", installer, 400 * MiB);
         } catch (const DownloadError&) {
             if (directEndpointReachable(claudeStorePage) &&
                 (openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage))) {
-                return {true, {}, L"普通网络不能下载 Claude 官方直链。已打开官方 Microsoft Store 入口。"};
+                return {true, {}, L"已打开 Claude Desktop 的 Microsoft Store 入口。"};
             }
+            if (deploymentError) throw UserError(L"Windows 无法安装 Claude Desktop MSIX（错误 " +
+                                                   std::to_wstring(deploymentError) + L"）。");
             throw;
         }
         report(InstallStage::Checking);
         if (!signedBy(installer, L"Anthropic, PBC")) throw UserError(L"无法验证 Claude 安装程序的发布者。");
         break;
+    }
     case Tool::DeepSeek:
-        downloadFile(L"https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe", installer, 900 * MiB);
+        if (!downloadToolHub(L"deepseek-harness", L"arch=x64&format=exe", installer, 900 * MiB, report)) {
+            downloadFile(L"https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe", installer, 900 * MiB);
+        }
         report(InstallStage::Checking);
         if (!signedBy(installer, L"Hangzhou DeepSeek Artificial Intelligence Co., Ltd.")) {
             throw UserError(L"无法验证 DeepSeek 安装程序的发布者。");
         }
         parameters = L"/D=" + destination.wstring();
         break;
-    case Tool::CodeBuddy:
-        downloadFile(codeBuddyUrl, installer, 480 * MiB);
-        report(InstallStage::Checking);
-        verifySha256(installer, codeBuddyHash);
+    case Tool::CodeBuddy: {
+        const auto mirror = downloadToolHub(L"codebuddy-ide", L"arch=x64&format=exe", installer, 480 * MiB, report);
+        if (!mirror) {
+            downloadFile(codeBuddyUrl, installer, 480 * MiB);
+            report(InstallStage::Checking);
+            verifySha256(installer, codeBuddyHash);
+        } else if (mirror->sha256 != codeBuddyHash && !signedBy(installer, L"Tencent Technology (Shenzhen) Company Limited")) {
+            throw UserError(L"无法验证 CodeBuddy 安装程序的发布者。");
+        }
         parameters = L"/DIR=\"" + destination.wstring() + L"\"";
         break;
+    }
     default:
         throw UserError(L"未找到当前应用的安装方式。");
     }

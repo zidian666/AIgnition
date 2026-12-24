@@ -43,6 +43,7 @@ struct LaunchResult {
 };
 
 const ToolInfo& toolInfo(Tool tool);
+std::array<const wchar_t*, 2> storePackageFamilies(Tool tool);
 fs::path localAppData();
 fs::path userHome();
 fs::path appDataDirectory();
@@ -60,6 +61,7 @@ LaunchResult launchApplication(const Installation& installation, bool openCodex 
 LaunchResult launchConsole(const Installation& installation, const fs::path& project);
 UninstallRoute uninstallRoute(Tool tool, const Installation& installation, const fs::path& managedExecutable);
 DWORD uninstallWindowsTool(HWND owner, Tool tool, const Installation& installation);
+DWORD installStorePackage(const fs::path& package);
 bool recycleProgramFile(HWND owner, Tool tool, const Installation& installation, const fs::path& managedExecutable);
 std::wstring readPreference(std::wstring_view key);
 bool writePreference(std::wstring_view key, const std::wstring& value);

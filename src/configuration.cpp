@@ -255,13 +255,8 @@ bool deepSeekMatches(const fs::path& home, const GatewayConfig& config) {
 
 std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfterImport) {
     if (tool == Tool::CodeBuddy || tool == Tool::Switch) throw UserError(L"当前应用使用独立配置方式。");
-    if (tool == Tool::Claude) {
-        std::string_view model = config.model;
-        if (model.starts_with("anthropic/")) model.remove_prefix(10);
-        if (!model.starts_with("claude-sonnet-") && !model.starts_with("claude-opus-") &&
-            !model.starts_with("claude-haiku-")) {
-            throw UserError(L"Claude Desktop 直连需要网关提供受支持的 Claude 模型 ID。");
-        }
+    if (tool == Tool::Claude && !isClaudeDesktopModel(config.model)) {
+        throw UserError(L"Claude Desktop 直连需要网关提供受支持的 Claude 模型 ID。");
     }
     const auto app = tool == Tool::ClaudeCode ? "claude" : toolInfo(tool).id;
     const auto link = "ccswitch://v1/import?resource=provider&app=" + std::string(app) +

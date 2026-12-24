@@ -792,10 +792,11 @@ void Application::redraw() {
     }
 
     set(Launch, L"启动 " + std::wstring(info.name));
-    set(ApiAddress, config_ ? L"API 地址  " + wide(config_->baseUrl) : L"");
+    set(ApiAddress, config_ ? L"API 地址  " + wide(config_->apiAddress()) : L"");
     const bool hasCode = GetWindowTextLengthW(get(ActivationCode)) > 0;
     set(Acquire, busy && job_ == Job::Acquire ? L"获取中…" : canUse ? (hasCode ? L"重新获取" : L"已获取") : L"获取 API 配置");
     set(ConfigurationStatus, config_ && config_->expired() ? L"Key 已到期" :
+        canUse && config_->model.empty() ? L"缺少可用模型" :
         applied_ && verified_[index] ? L"连接正常" :
         applied_ ? L"已配置 · 待测试" : pending_[index] ? L"待确认" : L"待配置");
     for (const auto control : {ToolSelector, ChooseToolPath, ViewToolPath, InstallTool, UninstallTool, ChooseManagerPath,
@@ -804,7 +805,7 @@ void Application::redraw() {
     enable(Launch, !busy && static_cast<bool>(installed_));
     enable(Acquire, !busy && hasCode);
     enable(CopyApi, !busy && canUse);
-    enable(Configure, !busy && canUse && (tool == Tool::CodeBuddy || static_cast<bool>(manager_)));
+    enable(Configure, !busy && canUse && !config_->model.empty() && (tool == Tool::CodeBuddy || static_cast<bool>(manager_)));
     enable(Test, !busy && canUse && applied_);
     const bool canRestore = tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) :
                             manager_ && (applied_ || pending_[index]);
@@ -880,7 +881,7 @@ std::wstring Application::activationCode() const {
 
 void Application::synchronizeConfig() {
     const auto index = static_cast<unsigned>(selected());
-    applied_ = config_ && configurationMatches(selected(), *config_);
+    applied_ = config_ && !config_->model.empty() && configurationMatches(selected(), *config_);
     if (applied_) pending_[index] = false;
     else verified_[index] = false;
 }
@@ -919,6 +920,7 @@ void Application::onTimer() {
                     notice(jobTool_ == Tool::ClaudeCode ? L"正在解压 Claude Code 安装包…" : L"正在解压 CC Switch 便携版…");
                     break;
                 case InstallStage::Running: notice(L"安装包已下载。请在官方安装向导中完成安装。"); break;
+                case InstallStage::Deploying: notice(L"Windows 正在部署安装包…"); break;
                 }
             }
         }
@@ -1001,8 +1003,9 @@ void Application::finishJob() {
                 InvalidateRect(get(ToggleMask), nullptr, FALSE);
             }
             synchronizeConfig();
-            notice(config_ && isDemoGateway(*config_) ? L"已获取本机演示 API 配置，Key 已加密保存。" :
-                                                       L"已获取 API 配置，Key 已加密保存。");
+            notice(isDemoGateway(*config_) ? L"已获取本机演示 API 配置，Key 已加密保存。" :
+                   config_->model.empty() ? L"已获取 API/KEY。网关未返回当前工具可用的模型，可先复制凭证。" :
+                                             L"已获取 API 配置，Key 已加密保存。");
             break;
         case Job::Install:
             if (result.install && result.install->external) {
@@ -1026,6 +1029,8 @@ void Application::finishJob() {
             if (jobTool_ == Tool::Switch ? static_cast<bool>(manager_) : static_cast<bool>(installed_)) {
                 if (jobTool_ == Tool::Claude) finishClaudeSetup();
                 else notice(L"安装完成，已检测到应用程序。");
+            } else if (result.install && !result.install->guidance.empty()) {
+                notice(result.install->guidance);
             } else {
                 notice(L"尚未检测到应用。可以点击「重新检测」，或在「查看路径」中选择已安装程序。");
             }
@@ -1112,6 +1117,14 @@ void Application::finishClaudeSetup() {
 }
 
 void Application::install(Tool tool) {
+    bool offlineCodex = false;
+    if (tool == Tool::Codex && !storePending_[static_cast<unsigned>(tool)]) {
+        const auto answer = MessageBoxW(window_, L"使用 ToolHub 下载 Codex 离线安装包？\n\n"
+            L"选择「是」将下载 MSIX 和许可证，并请求管理员权限为这台电脑的用户预配应用。\n"
+            L"选择「否」打开 Microsoft Store。", L"安装 Codex", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+        if (answer != IDYES && answer != IDNO) return;
+        offlineCodex = answer == IDYES;
+    }
     fs::path path;
     if (toolInfo(tool).configurablePath) {
         path = destination(tool);
@@ -1121,9 +1134,9 @@ void Application::install(Tool tool) {
     }
     shownInstallStage_ = InstallStage::Downloading;
     installStage_.store(shownInstallStage_);
-    startJob(Job::Install, tool, tool == Tool::Codex ? L"正在打开 Microsoft Store…" : L"正在下载官方安装包…",
-             [this, tool, path] {
-                 return WorkResult{{}, installDesktopTool(tool, path, [this](InstallStage stage) {
+    startJob(Job::Install, tool, tool == Tool::Codex && !offlineCodex ? L"正在打开 Microsoft Store…" : L"正在下载安装包…",
+             [this, tool, path, offlineCodex] {
+                 return WorkResult{{}, installDesktopTool(window_, tool, path, offlineCodex, [this](InstallStage stage) {
                      installStage_.store(stage);
                  })};
              });
@@ -1213,6 +1226,10 @@ void Application::finishGatewayConfiguration() {
 void Application::configure() {
     if (!config_ || config_->expired()) {
         notice(L"请先获取有效的 API 配置。");
+        return;
+    }
+    if (config_->model.empty()) {
+        notice(L"当前 API 没有返回可用于该工具的模型。");
         return;
     }
     const auto tool = selected();
