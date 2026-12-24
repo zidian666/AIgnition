@@ -279,11 +279,11 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination,
     return {false, std::move(installation), {}};
 }
 
-bool launchImport(const Installation& manager, Tool tool, const std::wstring& link) {
-    if (!supportsImport(manager, tool) || !link.starts_with(L"ccswitch://v1/import?")) return false;
-    const auto argument = L"\"" + link + L"\"";
-    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", manager.executable.c_str(),
-        argument.c_str(), manager.path.c_str(), SW_SHOWNORMAL)) > 32;
+LaunchResult launchImport(const Installation& manager, Tool tool, const std::wstring& link) {
+    if (!supportsImport(manager, tool) || !link.starts_with(L"ccswitch://v1/import?")) {
+        return {LaunchState::Failed, ERROR_INVALID_PARAMETER};
+    }
+    return launchApplication(manager, false, L"\"" + link + L"\"");
 }
 
 } // namespace ai

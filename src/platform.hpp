@@ -54,7 +54,8 @@ bool supportsImport(const Installation& installation, Tool tool);
 fs::path chooseExecutable(HWND owner, Tool tool);
 fs::path chooseDirectory(HWND owner, const fs::path& initialFolder, const wchar_t* title = L"选择安装目录");
 bool openShell(const std::wstring& target);
-LaunchResult launchApplication(const Installation& installation, bool openCodex = false);
+LaunchResult launchApplication(const Installation& installation, bool openCodex = false,
+                               const std::wstring& arguments = {});
 LaunchResult launchConsole(const Installation& installation, const fs::path& project);
 UninstallRoute uninstallRoute(Tool tool, const Installation& installation, const fs::path& managedExecutable);
 bool openUninstallSettings(const Installation& installation);

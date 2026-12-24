@@ -37,7 +37,7 @@ constexpr COLORREF amber = RGB(245, 161, 0);
 constexpr COLORREF gray = RGB(155, 163, 174);
 constexpr COLORREF red = RGB(207, 53, 53);
 
-enum class Job { Acquire, Install, Test, Launch };
+enum class Job { Acquire, Install, Import, Test, Launch };
 
 struct WorkResult {
     std::optional<GatewayConfig> configuration;
@@ -61,6 +61,12 @@ std::wstring versionLabel(const Installation& installation) {
     if (!installation) return L"未检测到";
     if (installation.version.empty()) return L"已安装";
     return (installation.version.starts_with(L'v') ? L"已安装 · " : L"已安装 · v") + installation.version;
+}
+
+std::wstring launchError(DWORD code) {
+    wchar_t value[16]{};
+    std::swprintf(value, std::size(value), L"0x%08lX", static_cast<unsigned long>(code));
+    return value;
 }
 
 Gdiplus::Color paintColor(COLORREF value) {
@@ -975,14 +981,28 @@ void Application::finishJob() {
             notice(!applied_ ? L"网关已响应，本地配置有变动，请重新配置。" :
                 config_ && isDemoGateway(*config_) ? L"本机演示网关已通过连接测试。" : L"API 地址、协议和模型已通过连接测试。");
             break;
+        case Job::Import: {
+            const auto outcome = *result.launch;
+            managerLaunch_ = outcome.state;
+            const auto index = static_cast<unsigned>(jobTool_);
+            pending_[index] = outcome.state != LaunchState::Failed;
+            synchronizeConfig();
+            if (outcome.state == LaunchState::Failed) {
+                notice(L"CC Switch 启动失败（Windows 错误 " + launchError(outcome.code) + L"）。");
+            } else if (applied_) {
+                notice(L"配置已生效。");
+            } else if (outcome.state == LaunchState::Requested) {
+                notice(L"已发起导入，尚未检测到 CC Switch 窗口。请查看 Windows 提示。");
+            } else {
+                notice(launchGuidance_);
+            }
+            break;
+        }
         case Job::Launch: {
             const auto outcome = *result.launch;
             if (jobTool_ == Tool::Switch) managerLaunch_ = outcome.state;
             if (outcome.state == LaunchState::Failed) {
-                wchar_t message[96]{};
-                std::swprintf(message, std::size(message), L"启动失败（Windows 错误 0x%08lX）。",
-                              static_cast<unsigned long>(outcome.code));
-                notice(message);
+                notice(L"启动失败（Windows 错误 " + launchError(outcome.code) + L"）。");
             } else if (outcome.state == LaunchState::Requested) {
                 notice(L"已发起启动，尚未检测到应用窗口。请查看 Windows 提示。");
             } else {
@@ -1119,12 +1139,13 @@ void Application::configure() {
         if (pending_[index] && MessageBoxW(window_, L"上一条导入还在等待确认。重新发起可能创建重复供应商。继续吗？",
                                            title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
         const bool preserveLogin = tool == Tool::Codex && codexImportNeedsLoginProtection();
-        if (!launchImport(manager_, tool, importLink(tool, *config_, !preserveLogin))) {
-            throw UserError(L"CC Switch 无法打开导入窗口。");
-        }
-        pending_[index] = true;
-        notice(preserveLogin ? L"请先导入供应商，再到 CC Switch 设置开启「保留官方登录」，然后切换。" :
-                              L"请在 CC Switch 中确认导入并启用配置。");
+        launchGuidance_ = preserveLogin ? L"请先导入供应商，再到 CC Switch 设置开启「保留官方登录」，然后切换。" :
+                                          L"请在 CC Switch 中确认导入并启用配置。";
+        startJob(Job::Import, tool, L"正在打开 CC Switch 导入窗口…",
+                 [manager = manager_, tool, link = importLink(tool, *config_, !preserveLogin)] {
+                     return WorkResult{{}, {}, launchImport(manager, tool, link)};
+                 });
+        return;
     }
     redraw();
 }

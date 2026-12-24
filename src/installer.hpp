@@ -14,6 +14,6 @@ struct InstallResult {
 
 InstallResult installDesktopTool(Tool tool, const fs::path& destination,
                                  const std::function<void(InstallStage)>& report);
-bool launchImport(const Installation& manager, Tool tool, const std::wstring& link);
+LaunchResult launchImport(const Installation& manager, Tool tool, const std::wstring& link);
 
 } // namespace ai

@@ -487,7 +487,7 @@ LaunchResult observeLaunch(const Installation& installation, HANDLE process, DWO
 
 } // namespace
 
-LaunchResult launchApplication(const Installation& installation, bool openCodex) {
+LaunchResult launchApplication(const Installation& installation, bool openCodex, const std::wstring& arguments) {
     if (!installation) return {LaunchState::Failed, ERROR_FILE_NOT_FOUND};
     if (openCodex && openShell(L"codex://new")) return observeLaunch(installation, nullptr, 0);
     if (installation.appId.empty()) {
@@ -497,6 +497,7 @@ LaunchResult launchApplication(const Installation& installation, bool openCodex)
         request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
         request.lpVerb = L"open";
         request.lpFile = installation.executable.c_str();
+        request.lpParameters = arguments.empty() ? nullptr : arguments.c_str();
         request.lpDirectory = installation.path.c_str();
         request.nShow = SW_SHOWNORMAL;
         if (!ShellExecuteExW(&request)) return {LaunchState::Failed, GetLastError()};
