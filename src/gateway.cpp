@@ -26,7 +26,8 @@ bool safeToken(std::string_view value, std::size_t max) {
 bool allowedProtocol(Tool tool, std::string_view protocol) {
     switch (tool) {
     case Tool::Codex: return protocol == "openai_responses";
-    case Tool::Claude: return protocol == "anthropic";
+    case Tool::Claude:
+    case Tool::ClaudeCode: return protocol == "anthropic";
     case Tool::DeepSeek: return protocol == "openai_chat" || protocol == "openai_responses" || protocol == "anthropic";
     case Tool::CodeBuddy: return protocol == "openai_chat";
     case Tool::Switch: return false;
@@ -108,8 +109,8 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
     if (config.auth != "bearer" && !(config.protocol == "anthropic" && config.auth == "x-api-key")) {
         throw UserError(L"当前协议不支持服务返回的鉴权方式。");
     }
-    if (tool == Tool::Claude && config.auth != "bearer") {
-        throw UserError(L"通过 CC Switch 导入 Claude Desktop 请使用 Bearer 鉴权。");
+    if ((tool == Tool::Claude || tool == Tool::ClaudeCode) && config.auth != "bearer") {
+        throw UserError(L"通过 CC Switch 导入 Claude 配置请使用 Bearer 鉴权。");
     }
     config.baseUrl = normalizeBaseUrl(getString(json, "base_url"), config.protocol);
     if (const auto expiry = json.find("expires_at"); expiry != json.end() && !expiry->is_null()) {

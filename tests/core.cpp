@@ -235,6 +235,37 @@ void testClaudeDesktopGateway(const fs::path& folder) {
             "Finalizing the gateway unexpectedly modified install-time settings");
 }
 
+void testClaudeCodeGateway(const fs::path& folder) {
+    const auto home = folder / L"CliHome";
+    const auto settings = home / L".claude" / L"settings.json";
+    const auto global = home / L".claude.json";
+    const auto config = parseGatewayConfig(Tool::ClaudeCode,
+        payload("anthropic", "https://gateway.invalid", "cli-model"));
+    require(toolInfo(Tool::ClaudeCode).id == "claude-code", "Claude Code uses the wrong activation ID");
+    require(utf8(importLink(Tool::ClaudeCode, config)).find("&app=claude&") != std::string::npos,
+            "Claude Code import was not routed to the CLI");
+
+    const Json env{{"ANTHROPIC_BASE_URL", config.baseUrl}, {"ANTHROPIC_AUTH_TOKEN", config.key},
+                   {"ANTHROPIC_MODEL", config.model}};
+    const auto body = Json{{"env", env}, {"language", "zh-CN"}}.dump();
+    require(!finalizeClaudeCodeGateway(settings, global, config) && !fs::exists(global),
+            "CLI onboarding changed before the gateway was applied");
+    writeFileAtomic(settings, body);
+    Json prior{{"hasCompletedOnboarding", false}, {"projects", {{"my-project", Json::object()}}}};
+    writeFileAtomic(global, prior.dump());
+    auto differentModel = config;
+    differentModel.model = "other";
+    require(!finalizeClaudeCodeGateway(settings, global, differentModel) && readFile(global, 4096) == prior.dump(),
+            "CLI onboarding changed after a different gateway was applied");
+    require(finalizeClaudeCodeGateway(settings, global, config), "CLI onboarding was not completed");
+    prior["hasCompletedOnboarding"] = true;
+    require(Json::parse(readFile(global, 4096)) == prior && readFile(settings, 4096) == body,
+            "CLI onboarding discarded unrelated settings");
+    writeFileAtomic(global, prior.dump());
+    require(finalizeClaudeCodeGateway(settings, global, config) && readFile(global, 4096) == prior.dump(),
+            "An already completed onboarding file was rewritten");
+}
+
 } // namespace
 
 int main() {
@@ -246,6 +277,7 @@ int main() {
         testCodeBuddyRestore(folder.path);
         testClaudeDeployment(folder.path);
         testClaudeDesktopGateway(folder.path);
+        testClaudeCodeGateway(folder.path);
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {

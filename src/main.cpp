@@ -143,8 +143,8 @@ private:
     Installation installed_;
     Installation manager_;
     std::optional<GatewayConfig> config_;
-    std::array<bool, 4> pending_{};
-    std::array<bool, 4> verified_{};
+    std::array<bool, harnessCount> pending_{};
+    std::array<bool, harnessCount> verified_{};
     std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
     std::future<WorkResult> work_;
     InstallStage shownInstallStage_ = InstallStage::Downloading;
@@ -152,7 +152,7 @@ private:
     std::optional<LaunchState> managerLaunch_;
     Job job_ = Job::Acquire;
     Tool jobTool_ = Tool::Codex;
-    std::array<bool, 4> storePending_{};
+    std::array<bool, harnessCount> storePending_{};
     bool applied_ = false;
     bool visibleCode_ = false;
 };
@@ -330,7 +330,7 @@ void Application::createControls() {
     label(ToolLabel, L"桌面工具");
     create(ToolSelector, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS);
     SetWindowSubclass(get(ToolSelector), selectorProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
-    for (unsigned value = 0; value < static_cast<unsigned>(Tool::Switch); ++value) {
+    for (unsigned value = 0; value < harnessCount; ++value) {
         SendMessageW(get(ToolSelector), CB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(toolInfo(static_cast<Tool>(value)).name.data()));
     }
@@ -517,7 +517,7 @@ void Application::drawSelector(HDC dc) const {
 }
 
 void Application::drawChoice(const DRAWITEMSTRUCT& item) const {
-    if (item.itemID >= static_cast<UINT>(Tool::Switch)) return;
+    if (item.itemID >= harnessCount) return;
     const auto fill = CreateSolidBrush(item.itemState & ODS_SELECTED ? RGB(232, 242, 255) : background);
     FillRect(item.hDC, &item.rcItem, fill);
     DeleteObject(fill);
@@ -678,6 +678,7 @@ void Application::redraw() {
     const bool busy = work_.valid();
     const bool canImport = supportsImport(manager_, tool);
     const bool canUse = config_ && !config_->expired();
+    set(ToolLabel, tool == Tool::ClaudeCode ? L"命令行工具" : L"桌面工具");
     set(ToolStatus, versionLabel(installed_));
     std::wstring toolPath;
     if (installed_) toolPath = installed_.path.wstring();
@@ -738,16 +739,24 @@ void Application::redraw() {
 void Application::notice(const std::wstring& value) { set(Notice, value); }
 
 void Application::launch(Tool tool, const Installation& installation, std::wstring guidance) {
+    fs::path project;
+    if (tool == Tool::ClaudeCode) {
+        project = chooseDirectory(window_, userHome(), L"选择 Claude Code 项目目录");
+        if (project.empty()) return;
+    }
     launchGuidance_ = std::move(guidance);
     startJob(Job::Launch, tool, L"正在启动 " + std::wstring(toolInfo(tool).name) + L"…",
-             [tool, installation] { return WorkResult{{}, {}, launchApplication(installation, tool == Tool::Codex)}; });
+             [tool, installation, project] {
+                 return WorkResult{{}, {}, tool == Tool::ClaudeCode ? launchConsole(installation, project) :
+                                   launchApplication(installation, tool == Tool::Codex)};
+             });
 }
 
 void Application::locate(Tool tool) {
     const auto path = chooseExecutable(window_, tool);
     if (path.empty()) return;
     if (!detectExecutable(tool, path)) {
-        notice(L"请选择对应桌面应用的可执行文件。");
+        notice(L"请选择当前工具对应的可执行文件。");
         return;
     }
     if (!writePreference(preferenceKey(L"Location.", tool), path.wstring())) {
@@ -755,7 +764,7 @@ void Application::locate(Tool tool) {
         return;
     }
     refresh();
-    notice(L"已定位桌面应用。");
+    notice(L"已定位应用程序。");
 }
 
 void Application::selectPath(Tool tool) {
@@ -764,7 +773,7 @@ void Application::selectPath(Tool tool) {
                               L"\n\n不支持配置安装路径").c_str(), title, MB_OK | MB_ICONINFORMATION);
         return;
     }
-    const auto path = chooseDirectory(window_, destination(tool));
+    const auto path = chooseDirectory(window_, destination(tool).parent_path());
     if (path.empty()) return;
     if (!usableInstallPath(path, toolInfo(tool).requiredSpace)) {
         notice(L"请选择有足够空间且可写的本地目录。");
@@ -896,7 +905,7 @@ void Application::finishJob() {
             refresh();
             if (jobTool_ == Tool::Switch ? static_cast<bool>(manager_) : static_cast<bool>(installed_)) {
                 if (jobTool_ == Tool::Claude) finishClaudeSetup();
-                else notice(L"安装完成，已检测到桌面应用。");
+                else notice(L"安装完成，已检测到应用程序。");
             } else {
                 notice(L"安装程序已退出，尚未检测到应用。可以刷新检测或手动定位。");
             }
@@ -973,7 +982,7 @@ void Application::acquire() {
 }
 
 void Application::finishGatewayConfiguration() {
-    if (config_ && selected() == Tool::Claude) finalizeClaudeDesktopGateway(localAppData(), *config_);
+    if (config_) finalizeGatewayConfiguration(selected(), *config_);
     synchronizeConfig();
 }
 
@@ -983,7 +992,7 @@ void Application::configure() {
         return;
     }
     const auto tool = selected();
-    if (tool == Tool::Claude) finishGatewayConfiguration();
+    if (tool == Tool::Claude || tool == Tool::ClaudeCode) finishGatewayConfiguration();
     if (tool == Tool::CodeBuddy) {
         if (!applied_) applyCodeBuddy(*config_, codeBuddyModels(), appDataDirectory());
         synchronizeConfig();
@@ -991,7 +1000,7 @@ void Application::configure() {
     } else if (applied_) {
         notice(L"当前配置已应用。");
     } else if (!supportsImport(manager_, tool)) {
-        notice(L"请安装支持当前桌面工具的 CC Switch 版本，或手动定位便携版。");
+        notice(L"请安装支持当前工具的 CC Switch 版本，或手动定位便携版。");
     } else {
         const auto index = static_cast<unsigned>(tool);
         if (pending_[index] && MessageBoxW(window_, L"上一条导入还在等待确认。重新发起可能创建重复供应商。继续吗？",
@@ -1034,7 +1043,7 @@ void Application::restore() {
         return;
     }
     launch(Tool::Switch, manager_, tool == Tool::DeepSeek ? L"请在 CC Switch 的 DeepSeek Harness 页移除此供应商。" :
-                                                          L"请在 CC Switch 切回原供应商，并重新启动桌面应用。");
+                                                          L"请在 CC Switch 切回原供应商，并重新启动应用。");
 }
 
 void Application::command(Control control, unsigned notification) {

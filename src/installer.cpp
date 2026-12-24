@@ -6,6 +6,7 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 
@@ -21,6 +22,9 @@ constexpr wchar_t ccSwitchUrl[] =
 constexpr auto ccSwitchHash = "dbb039d205b5f53716e15f99ed3c5e78629b563ca9d33c78e7943cc629e930f0";
 constexpr wchar_t codexStorePage[] = L"https://apps.microsoft.com/detail/9PLM9XGG6VKS";
 constexpr wchar_t claudeStorePage[] = L"https://apps.microsoft.com/detail/9P6K58THS811?gl=CN&hl=zh-CN";
+constexpr wchar_t claudeCodeReleases[] = L"https://downloads.claude.ai/claude-code-releases";
+constexpr wchar_t claudeCodeBucket[] =
+    L"https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 
 struct TempDirectory {
     fs::path path;
@@ -128,6 +132,46 @@ void requireEmptyDirectory(const fs::path& destination, Tool tool) {
     }
 }
 
+std::string downloadClaudeCode(std::wstring_view repository, const fs::path& staging) {
+    const auto versionFile = staging / L"release-version";
+    downloadFile(std::wstring(repository) + L"/latest", versionFile, 128);
+    auto version = readFile(versionFile, 128);
+    const auto last = version.find_last_not_of(" \r\n\t");
+    if (last != version.npos) version.resize(last + 1);
+    if (version.empty() || version.front() == '.' || version.back() == '.' || version.find("..") != version.npos ||
+        std::count(version.begin(), version.end(), '.') != 2 || version.find_first_not_of("0123456789.") != version.npos) {
+        throw DownloadError(L"普通网络不能下载。Claude Code 发布渠道未返回有效版本号。");
+    }
+    downloadFile(std::wstring(repository) + L"/" + wide(version) + L"/win32-x64/claude.exe",
+                 staging / L"claude.exe", 512 * MiB);
+    return version;
+}
+
+InstallResult installClaudeCode(const fs::path& destination, const std::function<void(InstallStage)>& report) {
+    const TempDirectory staging(destination.parent_path());
+    std::string version;
+    try {
+        version = downloadClaudeCode(claudeCodeReleases, staging.path);
+    } catch (const DownloadError&) {
+        version = downloadClaudeCode(claudeCodeBucket, staging.path);
+    }
+    report(InstallStage::Checking);
+    const auto binary = staging.path / L"claude.exe";
+    if (!signedBy(binary, L"Anthropic, PBC") || !detectExecutable(Tool::ClaudeCode, binary)) {
+        throw UserError(L"无法验证 Claude Code 可执行文件的发布者或格式。");
+    }
+
+    requireEmptyDirectory(destination, Tool::ClaudeCode);
+    fs::create_directories(destination);
+    const auto executable = destination / L"claude.exe";
+    if (!MoveFileExW(binary.c_str(), executable.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        throw UserError(L"无法保存 Claude Code，请检查安装目录。");
+    }
+    auto installation = detectExecutable(Tool::ClaudeCode, executable);
+    if (installation && installation.version.empty()) installation.version = wide(version);
+    return {false, std::move(installation), {}};
+}
+
 void unpackSwitch(const fs::path& archive, const fs::path& destination) {
     fs::create_directories(destination.parent_path());
     const TempDirectory staging(destination.parent_path());
@@ -168,6 +212,7 @@ InstallResult installDesktopTool(Tool tool, const fs::path& destination,
     }
 
     if (toolInfo(tool).configurablePath) requireEmptyDirectory(destination, tool);
+    if (tool == Tool::ClaudeCode) return installClaudeCode(destination, report);
     const TempDirectory work(appDataDirectory() / L"Downloads");
     if (tool == Tool::Switch) {
         const auto zip = work.path / L"CC-Switch.zip";

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cwchar>
+#include <fstream>
 #include <vector>
 
 namespace ai {
@@ -16,9 +17,10 @@ namespace {
 
 constexpr auto MiB = 1024ULL * 1024;
 constexpr wchar_t preferences[] = L"Software\\AI Access Assistant";
-constexpr std::array<ToolInfo, 5> tools{{
+constexpr std::array<ToolInfo, harnessCount + 1> tools{{
     {L"Codex", "codex", L"Codex", {L"Codex.exe", L"ChatGPT.exe", {}}, false, 0},
     {L"Claude Desktop", "claude-desktop", L"Claude Desktop", {L"Claude.exe", {}, {}}, false, 0},
+    {L"Claude Code", "claude-code", L"Claude Code", {L"claude.exe", {}, {}}, true, 800 * MiB},
     {L"DeepSeek Harness", "dsh", L"DeepSeek Harness", {L"DeepSeek Harness.exe", {}, {}}, true, 2500 * MiB},
     {L"CodeBuddy IDE", "codebuddy-ide", L"CodeBuddy IDE", {L"CodeBuddy.exe", L"CodeBuddy CN.exe", L"WorkBuddy Code.exe"}, true, 1800 * MiB},
     {L"CC Switch", "cc-switch", L"CC Switch", {L"cc-switch.exe", {}, {}}, true, 300 * MiB},
@@ -53,6 +55,26 @@ bool fileExists(const fs::path& path) {
     if (path.empty()) return false;
     const auto attributes = GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool isConsoleExecutable(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    IMAGE_DOS_HEADER dos{};
+    if (!stream.read(reinterpret_cast<char*>(&dos), sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos))) return false;
+
+    stream.seekg(dos.e_lfanew);
+    DWORD signature = 0;
+    IMAGE_FILE_HEADER file{};
+    constexpr auto subsystemOffset = offsetof(IMAGE_OPTIONAL_HEADER64, Subsystem);
+    static_assert(subsystemOffset == offsetof(IMAGE_OPTIONAL_HEADER32, Subsystem));
+    if (!stream.read(reinterpret_cast<char*>(&signature), sizeof(signature)) || signature != IMAGE_NT_SIGNATURE ||
+        !stream.read(reinterpret_cast<char*>(&file), sizeof(file)) ||
+        file.SizeOfOptionalHeader < subsystemOffset + sizeof(WORD)) return false;
+
+    stream.seekg(subsystemOffset, std::ios::cur);
+    WORD subsystem = 0;
+    return stream.read(reinterpret_cast<char*>(&subsystem), sizeof(subsystem)) && subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI;
 }
 
 std::wstring fileVersion(const fs::path& path) {
@@ -97,6 +119,7 @@ bool matchesProduct(Tool tool, std::wstring_view name) {
     switch (tool) {
     case Tool::Codex: return equal(name, L"ChatGPT") || equal(name, L"Codex");
     case Tool::Claude: return equal(name, L"Claude") || equal(name, L"Claude Desktop");
+    case Tool::ClaudeCode: return equal(name, L"Claude Code") || equal(name, L"Anthropic.ClaudeCode");
     case Tool::DeepSeek: return equal(name, L"DeepSeek Harness");
     case Tool::CodeBuddy: return prefix(L"CodeBuddy") || prefix(L"WorkBuddy Code");
     case Tool::Switch: return equal(name, L"CC Switch");
@@ -269,6 +292,8 @@ Installation detectExecutable(Tool tool, const fs::path& file) {
     const auto name = file.filename().wstring();
     for (const auto expected : toolInfo(tool).executables) {
         if (!expected.empty() && equal(name, expected)) {
+            if ((tool == Tool::ClaudeCode && !isConsoleExecutable(file)) ||
+                (tool == Tool::Claude && isConsoleExecutable(file))) return {};
             return {file.parent_path(), file, {}, fileVersion(file)};
         }
     }
@@ -305,6 +330,26 @@ Installation detectInstallation(Tool tool, const fs::path& preferred) {
     if (tool == Tool::Claude) {
         if (auto result = inFolder(tool, local / L"AnthropicClaude")) return result;
     }
+    if (tool == Tool::ClaudeCode) {
+        if (auto result = inFolder(tool, userHome() / L".local" / L"bin")) return result;
+        if (auto result = inFolder(tool, local / L"Microsoft" / L"WinGet" / L"Links")) return result;
+        const auto searchPath = environment(L"PATH");
+        std::wstring_view remaining(searchPath);
+        while (!remaining.empty()) {
+            const auto end = remaining.find(L';');
+            auto entry = remaining.substr(0, end);
+            if (entry.size() > 1 && entry.front() == L'"' && entry.back() == L'"') {
+                entry.remove_prefix(1);
+                entry.remove_suffix(1);
+            }
+            const fs::path directory(entry);
+            if (directory.is_absolute()) {
+                if (auto result = inFolder(tool, directory)) return result;
+            }
+            if (end == remaining.npos) break;
+            remaining.remove_prefix(end + 1);
+        }
+    }
     if (tool == Tool::CodeBuddy) {
         if (auto result = inFolder(tool, local / L"Programs" / L"CodeBuddy")) return result;
     }
@@ -316,12 +361,12 @@ Installation detectInstallation(Tool tool, const fs::path& preferred) {
 }
 
 bool supportsImport(const Installation& installation, Tool tool) {
-    if (!installation || tool == Tool::CodeBuddy) return false;
+    if (!installation || tool == Tool::CodeBuddy || tool == Tool::Switch) return false;
     const auto handler = protocolHandler();
     const bool registered = !handler.empty() && equal(handler.lexically_normal().wstring(),
                                                        installation.executable.lexically_normal().wstring());
     if (!registered && !fileExists(installation.path / L"portable.ini")) return false;
-    const auto minimum = tool == Tool::Codex ? std::array{4, 0, 10} : std::array{4, 0, 26};
+    const auto minimum = tool == Tool::Codex || tool == Tool::ClaudeCode ? std::array{4, 0, 10} : std::array{4, 0, 26};
     return versionParts(installation.version) >= minimum;
 }
 
@@ -336,21 +381,20 @@ fs::path chooseExecutable(HWND owner, Tool tool) {
     dialog.lpstrFile = buffer.data();
     dialog.nMaxFile = static_cast<DWORD>(buffer.size());
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    dialog.lpstrTitle = L"定位桌面应用";
+    dialog.lpstrTitle = L"定位应用程序";
     return GetOpenFileNameW(&dialog) ? fs::path(buffer.c_str()) : fs::path{};
 }
 
-fs::path chooseDirectory(HWND owner, const fs::path& current) {
+fs::path chooseDirectory(HWND owner, const fs::path& initialFolder, const wchar_t* title) {
     IFileOpenDialog* dialog = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&dialog)))) return {};
     FILEOPENDIALOGOPTIONS options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    dialog->SetTitle(L"选择安装目录");
+    dialog->SetTitle(title);
     IShellItem* initial = nullptr;
-    const auto parent = current.parent_path();
-    if (SUCCEEDED(SHCreateItemFromParsingName(parent.c_str(), nullptr, IID_PPV_ARGS(&initial)))) {
+    if (SUCCEEDED(SHCreateItemFromParsingName(initialFolder.c_str(), nullptr, IID_PPV_ARGS(&initial)))) {
         dialog->SetFolder(initial);
         initial->Release();
     }
@@ -469,6 +513,22 @@ LaunchResult launchApplication(const Installation& installation, bool openCodex)
     const auto result = observeLaunch(installation, process, pid);
     if (process) CloseHandle(process);
     return result;
+}
+
+LaunchResult launchConsole(const Installation& installation, const fs::path& project) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(installation.executable.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE,
+                        nullptr, project.c_str(), &startup, &process)) {
+        return {LaunchState::Failed, GetLastError()};
+    }
+    CloseHandle(process.hThread);
+    DWORD code = 0;
+    const bool failed = WaitForSingleObject(process.hProcess, 600) == WAIT_OBJECT_0 &&
+                        GetExitCodeProcess(process.hProcess, &code) && code != 0;
+    CloseHandle(process.hProcess);
+    return failed ? LaunchResult{LaunchState::Failed, code} : LaunchResult{LaunchState::Opened};
 }
 
 std::wstring readPreference(std::wstring_view key) {

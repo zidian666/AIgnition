@@ -1,6 +1,6 @@
 # AI 接入助手
 
-Windows x64 免安装配置助手。窗口有桌面工具、管理工具、激活码和启动四行，支持 ChatGPT 桌面应用中的 Codex、Claude Desktop、DeepSeek Harness 桌面版和 CodeBuddy IDE。
+Windows x64 免安装配置助手。窗口有工具、管理工具、激活码和启动四行，支持 ChatGPT 桌面应用中的 Codex、Claude Desktop、Claude Code CLI、DeepSeek Harness 桌面版和 CodeBuddy IDE。
 
 ## 构建与运行
 
@@ -19,12 +19,14 @@ ctest --test-dir build --output-on-failure
 
 1. 选择桌面工具。已安装的应用会显示版本和路径。检测不到时，可以安装或手动定位。支持选目录的安装器默认使用盘符最大的可写本地固定盘，空间不足时回退到当前用户的本地应用数据目录。
 2. 需要 CC Switch 的工具会显示该管理工具的安装状态和导入能力。助手可以下载已校验的便携版。Codex 的安装由 Microsoft Store 完成。Claude 的官方安装器有系统授权步骤，直链不可用时尝试官方列出的 Microsoft Store 入口。DeepSeek 和 CodeBuddy 会打开各自的安装向导并传入所选目录。
-3. 输入激活码并点击「获取 API 配置」。点击「配置」后，Codex、Claude Desktop 和 DeepSeek 通过 CC Switch 的供应商导入确认框应用配置，CodeBuddy IDE 则更新用户级 `models.json`。DeepSeek 和 CodeBuddy 首次应用后，在桌面应用的模型菜单里选择新模型。
+3. 输入激活码并点击「获取 API 配置」。点击「配置」后，Codex、Claude Desktop、Claude Code 和 DeepSeek 通过 CC Switch 的供应商导入确认框应用配置，CodeBuddy IDE 则更新用户级 `models.json`。DeepSeek 和 CodeBuddy 首次应用后，在桌面应用的模型菜单里选择新模型。
 4. 「测试连接」使用获取的协议、模型和 Key 发出一次最小推理请求，可能产生少量用量。「启动」打开对应的桌面应用。最终验证时，在桌面应用内另发一次请求，并在网关日志确认它走的是所配置的路由。
 
 CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他模型和设置。若该条目已被用户修改，界面会提示先检查冲突。通过 CC Switch 导入的配置使用 CC Switch 切回原供应商，或在 DeepSeek 的管理页移除该供应商。Codex 检测到现有登录时会提示先在 CC Switch 开启保留官方登录。
 
 助手确认 Claude Desktop 安装完成后，会在当前用户的 Claude 本地配置中合并 `"deploymentMode": "3p"`。官方安装器和 Microsoft Store 安装都适用。通过 CC Switch 启用网关后，助手会核对当前选中的网关地址、Key 和模型，再把 `"disableDeploymentModeChooser": true` 合并到该网关配置里。Claude 已运行时，完全退出后再打开。
+
+Claude Code 使用 Anthropic 签名的 Windows x64 可执行文件，支持选择安装目录。通过 CC Switch 应用网关后，助手核对 CLI 用户设置，再在 `~/.claude.json` 中合并 `"hasCompletedOnboarding": true`。启动时选择项目目录，助手会在新终端打开 Claude Code。
 
 安装包下载和商店入口检测都使用 WinHTTP 直连。官方渠道不可达时，界面显示「普通网络不能下载」。商店页面可达代表入口可打开，实际安装结果以 Windows 商店为准。
 
@@ -59,6 +61,7 @@ CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他�
 | --- | --- |
 | `codex` | `openai_responses`，使用该版本桌面应用可识别的模型 ID |
 | `claude-desktop` | `anthropic` 和 `bearer`，提供 Claude Desktop 直连支持的模型 ID |
+| `claude-code` | `anthropic` 和 `bearer` |
 | `dsh` | `openai_chat`、`openai_responses` 或 `anthropic` |
 | `codebuddy-ide` | `openai_chat` |
 
@@ -68,6 +71,7 @@ CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他�
 
 - [ChatGPT 桌面应用部署](https://learn.chatgpt.com/docs/enterprise/windows-deployment) · [Windows 网关配置](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-the-windows-app)
 - [Claude Desktop 安装与第三方推理](https://claude.com/docs/third-party/claude-desktop/installation) · [LLM 网关](https://claude.com/docs/third-party/claude-desktop/gateway)
+- [Claude Code Windows 安装与签名](https://code.claude.com/docs/en/setup)
 - [DeepSeek Harness Windows 安装](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.zh.md)
 - [CodeBuddy IDE 模型配置](https://www.codebuddy.cn/docs/ide/Features/models) · [CodeBuddy CN 发布清单](https://github.com/microsoft/winget-pkgs/tree/master/manifests/t/Tencent/CodeBuddy/CN/1.106.1)
 - [CC Switch 安装](https://github.com/farion1231/cc-switch#download--installation) · [深链接协议](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/zh/5-faq/5.3-deeplink.md)

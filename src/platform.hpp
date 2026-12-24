@@ -12,7 +12,8 @@ namespace ai {
 
 namespace fs = std::filesystem;
 
-enum class Tool : unsigned { Codex, Claude, DeepSeek, CodeBuddy, Switch };
+enum class Tool : unsigned { Codex, Claude, ClaudeCode, DeepSeek, CodeBuddy, Switch };
+inline constexpr auto harnessCount = static_cast<unsigned>(Tool::Switch);
 
 struct ToolInfo {
     std::wstring_view name;
@@ -50,9 +51,10 @@ Installation detectInstallation(Tool tool, const fs::path& preferred);
 Installation detectExecutable(Tool tool, const fs::path& file);
 bool supportsImport(const Installation& installation, Tool tool);
 fs::path chooseExecutable(HWND owner, Tool tool);
-fs::path chooseDirectory(HWND owner, const fs::path& current);
+fs::path chooseDirectory(HWND owner, const fs::path& initialFolder, const wchar_t* title = L"选择安装目录");
 bool openShell(const std::wstring& target);
 LaunchResult launchApplication(const Installation& installation, bool openCodex = false);
+LaunchResult launchConsole(const Installation& installation, const fs::path& project);
 std::wstring readPreference(std::wstring_view key);
 bool writePreference(std::wstring_view key, const std::wstring& value);
 std::wstring environment(std::wstring_view name);

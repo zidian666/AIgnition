@@ -175,6 +175,34 @@ fs::path homeWithOverride(const wchar_t* variable, const wchar_t* folder) {
     return userHome() / folder;
 }
 
+fs::path claudeCodeGlobalConfig() {
+    const fs::path override(environment(L"CLAUDE_CONFIG_DIR"));
+    return (override.is_absolute() ? override : userHome()) / L".claude.json";
+}
+
+fs::path claudeCodeSettings() {
+    return homeWithOverride(L"CLAUDE_CONFIG_DIR", L".claude") / L"settings.json";
+}
+
+bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const GatewayConfig& config, bool finalize) {
+    if (!settings.is_absolute() || !global.is_absolute() || config.expired() || !fs::exists(settings)) return false;
+    const auto loaded = readJson(settings);
+    const auto env = loaded.find("env");
+    if (env == loaded.end() || !env->is_object() ||
+        env->value("ANTHROPIC_BASE_URL", std::string{}) != config.baseUrl ||
+        env->value("ANTHROPIC_AUTH_TOKEN", std::string{}) != config.key ||
+        env->value("ANTHROPIC_MODEL", std::string{}) != config.model) return false;
+
+    const auto before = fs::exists(global) ? std::optional(readFile(global, configLimit)) : std::nullopt;
+    auto data = before && !trim(*before).empty() ? parseObject(*before) : Json::object();
+    if (data.contains("hasCompletedOnboarding") && data.at("hasCompletedOnboarding") == true) return true;
+    if (!finalize || readJson(settings) != loaded ||
+        (before ? !fs::exists(global) || readFile(global, configLimit) != *before : fs::exists(global))) return false;
+    data["hasCompletedOnboarding"] = true;
+    writeFileAtomic(global, data.dump(2) + "\n");
+    return true;
+}
+
 bool deepSeekMatches(const fs::path& home, const GatewayConfig& config) {
     const auto patch = home / L"profiles" / L"desktop" / L"cordis.patch.yml";
     if (!fs::exists(patch)) return false;
@@ -235,7 +263,8 @@ std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfter
             throw UserError(L"Claude Desktop 直连需要网关提供受支持的 Claude 模型 ID。");
         }
     }
-    const auto link = "ccswitch://v1/import?resource=provider&app=" + std::string(toolInfo(tool).id) +
+    const auto app = tool == Tool::ClaudeCode ? "claude" : toolInfo(tool).id;
+    const auto link = "ccswitch://v1/import?resource=provider&app=" + std::string(app) +
         "&name=" + urlencode(utf8(L"AI 接入助手")) + "&endpoint=" + urlencode(config.baseUrl) +
         "&apiKey=" + urlencode(config.key) + "&model=" + urlencode(config.model) +
         "&apiFormat=" + urlencode(config.protocol) + (enableAfterImport ? "&enabled=true" : "&enabled=false");
@@ -261,6 +290,7 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
         switch (tool) {
         case Tool::Codex: return codexMatches(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config);
         case Tool::Claude: return claudeDesktopGateway(localAppData(), config, false);
+        case Tool::ClaudeCode: return claudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config, false);
         case Tool::DeepSeek: return deepSeekMatches(homeWithOverride(L"DSH_HOME", L".dsh"), config);
         case Tool::CodeBuddy: {
             const auto path = codeBuddyModels();
@@ -282,6 +312,18 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
 
 bool finalizeClaudeDesktopGateway(const fs::path& local, const GatewayConfig& config) {
     return claudeDesktopGateway(local, config, true);
+}
+
+bool finalizeClaudeCodeGateway(const fs::path& settings, const fs::path& global, const GatewayConfig& config) {
+    return claudeCodeGateway(settings, global, config, true);
+}
+
+bool finalizeGatewayConfiguration(Tool tool, const GatewayConfig& config) {
+    switch (tool) {
+    case Tool::Claude: return finalizeClaudeDesktopGateway(localAppData(), config);
+    case Tool::ClaudeCode: return finalizeClaudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config);
+    default: return false;
+    }
 }
 
 void prepareClaudeDeployment(const fs::path& local) {
