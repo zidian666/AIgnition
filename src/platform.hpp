@@ -29,6 +29,7 @@ struct Installation {
     fs::path executable;
     std::wstring appId;
     std::wstring version;
+    std::wstring packageFullName{};
 
     explicit operator bool() const { return !executable.empty() || !appId.empty(); }
 };
@@ -58,7 +59,7 @@ LaunchResult launchApplication(const Installation& installation, bool openCodex 
                                const std::wstring& arguments = {});
 LaunchResult launchConsole(const Installation& installation, const fs::path& project);
 UninstallRoute uninstallRoute(Tool tool, const Installation& installation, const fs::path& managedExecutable);
-bool openUninstallSettings(const Installation& installation);
+DWORD uninstallWindowsTool(HWND owner, Tool tool, const Installation& installation);
 bool recycleProgramFile(HWND owner, Tool tool, const Installation& installation, const fs::path& managedExecutable);
 std::wstring readPreference(std::wstring_view key);
 bool writePreference(std::wstring_view key, const std::wstring& value);

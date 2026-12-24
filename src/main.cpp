@@ -37,12 +37,24 @@ constexpr COLORREF amber = RGB(245, 161, 0);
 constexpr COLORREF gray = RGB(155, 163, 174);
 constexpr COLORREF red = RGB(207, 53, 53);
 
-enum class Job { Acquire, Install, Import, Test, Launch };
+enum class Job { Acquire, Install, Uninstall, Import, Test, Launch };
+
+struct UninstallResult {
+    DWORD code;
+    bool stillInstalled;
+    Installation target;
+};
+
+struct PendingUninstall {
+    Installation target;
+    std::chrono::steady_clock::time_point deadline;
+};
 
 struct WorkResult {
     std::optional<GatewayConfig> configuration;
     std::optional<InstallResult> install;
     std::optional<LaunchResult> launch{};
+    std::optional<UninstallResult> uninstall{};
 };
 
 enum Control : int {
@@ -61,6 +73,11 @@ std::wstring versionLabel(const Installation& installation) {
     if (!installation) return L"未检测到";
     if (installation.version.empty()) return L"已安装";
     return (installation.version.starts_with(L'v') ? L"已安装 · " : L"已安装 · v") + installation.version;
+}
+
+bool sameInstallation(const Installation& left, const Installation& right) {
+    return left && right && left.executable == right.executable && left.appId == right.appId &&
+           left.packageFullName == right.packageFullName;
 }
 
 std::wstring launchError(DWORD code) {
@@ -138,6 +155,8 @@ private:
     void restore();
     void synchronizeConfig();
     void onTimer();
+    void checkUninstalls();
+    void showUninstalled(Tool tool);
     void finishJob();
     void startJob(Job job, Tool tool, const std::wstring& status, std::function<WorkResult()> run);
     void notice(const std::wstring& value);
@@ -180,6 +199,8 @@ private:
     Job job_ = Job::Acquire;
     Tool jobTool_ = Tool::Codex;
     std::array<bool, harnessCount> storePending_{};
+    std::array<std::optional<PendingUninstall>, harnessCount + 1> pendingUninstalls_{};
+    std::chrono::steady_clock::time_point nextUninstallCheck_{};
     bool applied_ = false;
     bool visibleCode_ = false;
 };
@@ -902,6 +923,7 @@ void Application::onTimer() {
         }
         return;
     }
+    checkUninstalls();
     const auto tool = selected();
     const auto index = static_cast<unsigned>(tool);
     for (const auto installing : {Tool::Claude, Tool::Codex}) {
@@ -931,6 +953,35 @@ void Application::onTimer() {
         }
     }
     if (config_ && config_->expired() && (IsWindowEnabled(get(CopyApi)) || IsWindowEnabled(get(Test)))) redraw();
+}
+
+void Application::checkUninstalls() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextUninstallCheck_) return;
+    nextUninstallCheck_ = now + std::chrono::seconds(2);
+    for (unsigned index = 0; index < pendingUninstalls_.size(); ++index) {
+        auto& pending = pendingUninstalls_[index];
+        if (!pending) continue;
+        if (now >= pending->deadline) {
+            pending.reset();
+            continue;
+        }
+        const auto tool = static_cast<Tool>(index);
+        const auto remaining = pending->target.executable.empty() ? detectInstallation(tool, {}) :
+            detectExecutable(tool, pending->target.executable);
+        if (sameInstallation(pending->target, remaining)) continue;
+        pending.reset();
+        if (tool == Tool::Switch || tool == selected()) {
+            refresh();
+            showUninstalled(tool);
+        }
+    }
+}
+
+void Application::showUninstalled(Tool tool) {
+    const auto name = std::wstring(toolInfo(tool).name);
+    const auto anotherCopy = tool == Tool::Switch ? static_cast<bool>(manager_) : static_cast<bool>(installed_);
+    notice(L"已卸载 " + name + (anotherCopy ? L"，仍检测到另一安装副本。" : L"。"));
 }
 
 void Application::finishJob() {
@@ -978,6 +1029,29 @@ void Application::finishJob() {
                 notice(L"尚未检测到应用。可以点击「重新检测」，或在「查看路径」中选择已安装程序。");
             }
             break;
+        case Job::Uninstall: {
+            refresh();
+            const auto name = std::wstring(toolInfo(jobTool_).name);
+            const auto& [code, stillInstalled, target] = *result.uninstall;
+            if (code == ERROR_CANCELLED || code == ERROR_INSTALL_USEREXIT ||
+                code == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
+                notice(L"已取消卸载 " + name + L"。");
+            } else if (code == ERROR_SUCCESS_REBOOT_REQUIRED || code == ERROR_SUCCESS_REBOOT_INITIATED) {
+                notice(L"请重启 Windows 以完成 " + name + L" 的卸载。");
+            } else if (code == ERROR_NOT_FOUND) {
+                notice(L"未找到 " + name + L" 注册的卸载程序。请通过原安装渠道卸载。");
+            } else if (code != ERROR_SUCCESS) {
+                notice(L"卸载 " + name + L" 失败（Windows 错误 " + launchError(code) + L"）。");
+            } else if (stillInstalled) {
+                // NSIS can launch a temporary copy of the wizard and exit before removal begins.
+                pendingUninstalls_[static_cast<unsigned>(jobTool_)] =
+                    PendingUninstall{target, std::chrono::steady_clock::now() + std::chrono::minutes(10)};
+                notice(L"请在 " + name + L" 的卸载向导中完成操作，助手会自动重新检测。");
+            } else {
+                showUninstalled(jobTool_);
+            }
+            break;
+        }
         case Job::Test:
             synchronizeConfig();
             verified_[static_cast<unsigned>(jobTool_)] = applied_;
@@ -1056,24 +1130,38 @@ void Application::install(Tool tool) {
 
 void Application::uninstall(Tool tool) {
     const auto& shown = tool == Tool::Switch ? manager_ : installed_;
-    const auto current = detectInstallation(tool, preferred(tool));
-    if (!current || current.executable != shown.executable || current.appId != shown.appId) {
+    const auto location = preferred(tool);
+    const auto current = detectInstallation(tool, location);
+    if (!sameInstallation(current, shown)) {
         refresh();
         notice(L"安装状态已变化。请确认当前程序后再点击「卸载」。");
         return;
     }
 
     const auto name = std::wstring(toolInfo(tool).name);
+    const auto caption = L"卸载 " + name;
     fs::path managed;
     if (tool == Tool::ClaudeCode) {
         managed = readPreference(preferenceKey(L"ManagedPortable.", tool));
         if (managed.empty()) managed = destination(tool) / L"claude.exe";
     }
     switch (uninstallRoute(tool, current, managed)) {
-    case UninstallRoute::Windows:
-        if (!openUninstallSettings(current)) throw UserError(L"无法打开 Windows 的已安装应用页面。");
-        notice(L"请在 Windows 中卸载 " + name + L"，完成后点击「重新检测」。");
+    case UninstallRoute::Windows: {
+        const auto message = L"确定卸载 " + name + L"？\n\n" + current.path.wstring() +
+            (current.packageFullName.empty() ? L"\n\n确认后将运行该应用的卸载程序。" :
+             L"\n\nWindows 将从当前用户移除此应用。该应用的本地数据可能会被删除。");
+        if (MessageBoxW(window_, message.c_str(), caption.c_str(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK) return;
+        pendingUninstalls_[static_cast<unsigned>(tool)].reset();
+        startJob(Job::Uninstall, tool, L"正在卸载 " + name + L"…", [owner = window_, tool, current, location] {
+            if (!sameInstallation(current, detectInstallation(tool, location))) {
+                return WorkResult{{}, {}, {}, UninstallResult{ERROR_NOT_FOUND, false, {}}};
+            }
+            const auto code = uninstallWindowsTool(owner, tool, current);
+            const auto stillInstalled = sameInstallation(current, detectInstallation(tool, location));
+            return WorkResult{{}, {}, {}, UninstallResult{code, stillInstalled, current}};
+        });
         return;
+    }
     case UninstallRoute::ExternalClaudeCode:
         if (MessageBoxW(window_, (L"请通过原安装方式卸载 Claude Code。\n\n" + current.path.wstring() +
                                   L"\n\n要打开程序所在的文件夹吗？").c_str(), L"卸载 Claude Code",
@@ -1087,7 +1175,6 @@ void Application::uninstall(Tool tool) {
 
     const auto message = L"将以下程序文件移入回收站？\n\n" + current.executable.wstring() +
                          L"\n\n配置、项目和同目录的其他文件会保留。";
-    const auto caption = L"卸载 " + name;
     if (MessageBoxW(window_, message.c_str(), caption.c_str(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK) return;
     if (!recycleProgramFile(window_, tool, current, managed)) {
         refresh();

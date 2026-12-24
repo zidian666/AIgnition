@@ -13,6 +13,10 @@
 #include <vector>
 
 namespace ai {
+namespace detail {
+DWORD removeStorePackage(const std::wstring& fullName);
+}
+
 namespace {
 
 constexpr auto MiB = 1024ULL * 1024;
@@ -128,7 +132,13 @@ bool matchesProduct(Tool tool, std::wstring_view name) {
     return false;
 }
 
-Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view, const fs::path& executable = {}) {
+struct RegisteredUninstaller {
+    std::wstring command;
+    std::wstring productCode;
+};
+
+Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view, const fs::path& executable = {},
+                                  RegisteredUninstaller* uninstaller = nullptr) {
     HKEY parent = nullptr;
     if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
                       0, KEY_READ | view, &parent) != ERROR_SUCCESS) return {};
@@ -155,6 +165,18 @@ Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view, const fs::
         if (result) {
             auto version = registryString(parent, key, L"DisplayVersion");
             if (!version.empty()) result.version = std::move(version);
+            if (uninstaller) {
+                DWORD isMsi = 0;
+                DWORD size = sizeof(isMsi);
+                GUID product{};
+                if (RegGetValueW(parent, key, L"WindowsInstaller", RRF_RT_REG_DWORD, nullptr, &isMsi, &size) == ERROR_SUCCESS &&
+                    isMsi == 1 && length == 38 && key[0] == L'{' && key[37] == L'}' &&
+                    SUCCEEDED(CLSIDFromString(key, &product))) {
+                    uninstaller->productCode.assign(key, length);
+                } else {
+                    uninstaller->command = registryString(parent, key, L"UninstallString");
+                }
+            }
         }
     }
     RegCloseKey(parent);
@@ -206,7 +228,7 @@ Installation fromPackage(const wchar_t* family) {
         }
         result = {path.data(), {}, std::move(appId),
                   std::to_wstring(version.Major) + L"." + std::to_wstring(version.Minor) + L"." +
-                  std::to_wstring(version.Build) + L"." + std::to_wstring(version.Revision)};
+                  std::to_wstring(version.Build) + L"." + std::to_wstring(version.Revision), name};
         newest = version.Version;
     }
     return result;
@@ -562,11 +584,81 @@ UninstallRoute uninstallRoute(Tool tool, const Installation& installation, const
     return UninstallRoute::ExternalClaudeCode;
 }
 
-bool openUninstallSettings(const Installation& installation) {
-    if (const auto at = installation.appId.find(L'!'); at != std::wstring::npos && at != 0) {
-        if (openShell(L"ms-settings:appsfeatures-app?" + installation.appId.substr(0, at))) return true;
+namespace {
+
+DWORD runUninstaller(HWND owner, const fs::path& file, const std::wstring& arguments) {
+    SHELLEXECUTEINFOW request{};
+    request.cbSize = sizeof(request);
+    request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    request.hwnd = owner;
+    request.lpVerb = L"open";
+    request.lpFile = file.c_str();
+    request.lpParameters = arguments.empty() ? nullptr : arguments.c_str();
+    const auto directory = file.parent_path();
+    request.lpDirectory = directory.c_str();
+    request.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&request)) return GetLastError();
+    if (!request.hProcess) return ERROR_INVALID_HANDLE;
+    DWORD code = ERROR_GEN_FAILURE;
+    if (WaitForSingleObject(request.hProcess, INFINITE) == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(request.hProcess, &code)) code = GetLastError();
     }
-    return openShell(L"ms-settings:appsfeatures");
+    CloseHandle(request.hProcess);
+    return code;
+}
+
+DWORD runRegisteredUninstaller(HWND owner, const Installation& installation, const RegisteredUninstaller& entry) {
+    if (!entry.productCode.empty()) {
+        wchar_t system[MAX_PATH]{};
+        if (!GetSystemDirectoryW(system, std::size(system))) return GetLastError();
+        return runUninstaller(owner, fs::path(system) / L"msiexec.exe", L"/x " + entry.productCode + L" /norestart");
+    }
+
+    std::wstring_view command(entry.command);
+    const auto start = command.find_first_not_of(L" \t");
+    if (start == command.npos) return ERROR_NOT_FOUND;
+    command.remove_prefix(start);
+    fs::path file;
+    std::size_t arguments = 0;
+    if (command.starts_with(L'"')) {
+        const auto end = command.find(L'"', 1);
+        if (end == command.npos) return ERROR_NOT_FOUND;
+        file = command.substr(1, end - 1);
+        arguments = end + 1;
+    } else {
+        // Some registered uninstallers leave paths with spaces unquoted. Find the executable in the app folder.
+        for (auto dot = command.find(L'.'); dot != command.npos; dot = command.find(L'.', dot + 1)) {
+            const auto end = dot + 4;
+            if (!equal(command.substr(dot, 4), L".exe") ||
+                (end != command.size() && command[end] != L' ' && command[end] != L'\t')) continue;
+            file = command.substr(0, end);
+            arguments = end;
+            break;
+        }
+    }
+    if (!file.is_absolute() || !equal(file.extension().wstring(), L".exe") || !fileExists(file) ||
+        !equal(file.parent_path().lexically_normal().native(), installation.path.lexically_normal().native())) {
+        return ERROR_NOT_FOUND;
+    }
+    const auto parameters = command.find_first_not_of(L" \t", arguments);
+    return runUninstaller(owner, file, parameters == command.npos ? std::wstring{} : std::wstring(command.substr(parameters)));
+}
+
+} // namespace
+
+DWORD uninstallWindowsTool(HWND owner, Tool tool, const Installation& installation) {
+    if (!installation.packageFullName.empty()) return detail::removeStorePackage(installation.packageFullName);
+    if (installation.executable.empty()) return ERROR_NOT_FOUND;
+    for (const auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        for (const auto view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+            RegisteredUninstaller entry;
+            if (fromUninstallRegistry(tool, root, view, installation.executable, &entry) &&
+                (!entry.productCode.empty() || !entry.command.empty())) {
+                return runRegisteredUninstaller(owner, installation, entry);
+            }
+        }
+    }
+    return ERROR_NOT_FOUND;
 }
 
 bool recycleProgramFile(HWND owner, Tool tool, const Installation& installation, const fs::path& managedExecutable) {
