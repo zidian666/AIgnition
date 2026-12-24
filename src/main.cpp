@@ -45,9 +45,9 @@ struct WorkResult {
 };
 
 enum Control : int {
-    ToolLabel = 100, ToolSelector, ToolStatus, ToolPath, ChooseToolPath, LocateTool, InstallTool,
+    ToolLabel = 100, ToolSelector, ToolStatus, ToolPath, ChooseToolPath, ViewToolPath, InstallTool,
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
-    LocateManager, InstallManager, OpenManager,
+    ViewManagerPath, InstallManager, OpenManager,
     ActivationLabel, ActivationCode, ToggleMask, Acquire, Configure, ApiAddress,
     LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, ToolPathNote, EndControls
 };
@@ -101,6 +101,7 @@ private:
     void redraw();
     void command(Control control, unsigned notification);
     void locate(Tool tool);
+    void viewPath(Tool tool);
     void selectPath(Tool tool);
     void launch(Tool tool, const Installation& installation, std::wstring guidance = {});
     void install(Tool tool);
@@ -340,7 +341,7 @@ void Application::createControls() {
     path(ToolPath);
     create(ToolPathNote, L"STATIC", installPathUnsupported.data(), SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX);
     button(ChooseToolPath, L"更改目录");
-    button(LocateTool, L"手动定位");
+    button(ViewToolPath, L"查看路径");
     button(InstallTool, L"安装");
 
     label(ManagerLabel, L"管理工具");
@@ -349,7 +350,7 @@ void Application::createControls() {
     status(ImportStatus);
     path(ManagerPath);
     button(ChooseManagerPath, L"更改目录");
-    button(LocateManager, L"手动定位");
+    button(ViewManagerPath, L"查看路径");
     button(InstallManager, L"安装");
     button(OpenManager, L"打开");
 
@@ -367,7 +368,7 @@ void Application::createControls() {
     button(Test, L"测试连接");
     button(Launch, L"启动 Codex");
     create(Notice, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
-    button(Refresh, L"刷新检测");
+    button(Refresh, L"重新检测");
     button(Restore, L"恢复配置");
 }
 
@@ -388,8 +389,8 @@ void Application::setFonts() {
         if (control == ToolLabel || control == ManagerLabel || control == ManagerName ||
             control == ActivationLabel || control == LaunchLabel || control == Launch) face = labelFont_;
         if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
-            control == Refresh || control == Restore || control == ChooseToolPath || control == LocateTool ||
-            control == ChooseManagerPath || control == LocateManager || control == OpenManager) face = secondaryFont_;
+            control == Restore || control == ChooseToolPath || control == ViewToolPath ||
+            control == ChooseManagerPath || control == ViewManagerPath || control == OpenManager) face = secondaryFont_;
         SendMessageW(get(control), WM_SETFONT, reinterpret_cast<WPARAM>(face), TRUE);
     }
     SendMessageW(get(ToolSelector), CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(30));
@@ -453,16 +454,15 @@ void Application::layout() {
     place(InstallTool, lastAction, 34, smallAction, 36);
     place(ToolPath, field, 76, configurable ? fieldWidth : fieldWidth - noteWidth - gap, 22);
     place(ToolPathNote, fieldEnd - noteWidth, 76, noteWidth, 22);
-    place(LocateTool, right, 74, smallAction, 26);
+    place(ViewToolPath, right, 74, smallAction, 26);
     place(ChooseToolPath, middleAction, 74, smallAction, 26);
-    place(Refresh, lastAction, 74, smallAction, 26);
 
     place(ManagerLabel, left, 129, 120, 36);
     place(ManagerName, field, 129, fieldWidth, 36);
     place(ManagerStatus, right, 129, edge - right - 103, 36);
     place(ImportStatus, edge - 96, 129, 96, 36);
     place(ManagerPath, field, 165, fieldWidth, 24);
-    place(LocateManager, right, 164, smallAction, 26);
+    place(ViewManagerPath, right, 164, smallAction, 26);
     place(ChooseManagerPath, middleAction, 164, smallAction, 26);
     place(InstallManager, lastAction, 162, smallAction, 30);
     place(OpenManager, lastAction, 164, smallAction, 26);
@@ -476,7 +476,9 @@ void Application::layout() {
     place(ApiAddress, field, 269, edge - field, 24);
 
     place(LaunchLabel, left, 332, 120, 40);
-    place(ConfigurationStatus, field, 332, fieldWidth, 40);
+    constexpr int detectWidth = 92;
+    place(ConfigurationStatus, field, 332, fieldWidth - detectWidth - gap, 40);
+    place(Refresh, fieldEnd - detectWidth, 332, detectWidth, 40);
     place(Test, right, 332, edge - launchWidth - gap - right, 40);
     place(Launch, edge - launchWidth, 332, launchWidth, 40);
     place(Notice, left, 377, fieldEnd - left, 29);
@@ -582,8 +584,8 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
-    const bool link = id == ChooseToolPath || id == LocateTool || id == ChooseManagerPath ||
-        id == LocateManager || id == OpenManager || id == Refresh || id == Restore;
+    const bool secondary = id == ChooseToolPath || id == ViewToolPath || id == ChooseManagerPath ||
+        id == ViewManagerPath || id == OpenManager || id == Restore;
     const bool acquired = id == Acquire && config_ && !config_->expired() &&
         GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
     const bool primary = id == Launch && !disabled;
@@ -599,11 +601,11 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     } else if (acquired) {
         color = RGB(0, 126, 17);
         outline = color;
-    } else if (link && !disabled) {
+    } else if (secondary && !disabled) {
         color = pressed ? RGB(0, 74, 157) : accent;
     }
     FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    if (!link && id != ToggleMask) roundedBox(item.hDC, item.rcItem, px(5), fill, outline);
+    if (id != ToggleMask) roundedBox(item.hDC, item.rcItem, px(5), fill, outline);
 
     if (id == ToggleMask) {
         const auto x = static_cast<float>((item.rcItem.left + item.rcItem.right) / 2);
@@ -628,7 +630,7 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     } else {
         wchar_t caption[160]{};
         GetWindowTextW(item.hwndItem, caption, std::size(caption));
-        const auto face = id == Launch ? labelFont_ : link ? secondaryFont_ : bodyFont_;
+        const auto face = id == Launch ? labelFont_ : secondary ? secondaryFont_ : bodyFont_;
         paintText(item.hDC, item.rcItem, face, color, caption, DT_CENTER | DT_END_ELLIPSIS);
     }
     if (focused && !(item.itemState & ODS_NOFOCUSRECT)) {
@@ -701,11 +703,9 @@ void Application::redraw() {
     set(ToolPath, toolPath);
     show(ToolPath, !toolPath.empty());
     show(ToolPathNote, !info.configurablePath);
-    set(ChooseToolPath, installed_ ? L"查看路径" : L"更改目录");
-    show(ChooseToolPath, installed_ || info.configurablePath);
+    show(ChooseToolPath, !installed_ && info.configurablePath);
     show(InstallTool, !installed_);
     set(InstallTool, storePending_[index] ? L"打开商店" : L"安装");
-    show(LocateTool, true);
 
     set(ManagerStatus, versionLabel(manager_));
     set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" :
@@ -731,7 +731,7 @@ void Application::redraw() {
     set(ConfigurationStatus, config_ && config_->expired() ? L"Key 已到期" :
         applied_ && verified_[index] ? L"连接正常" :
         applied_ ? L"已配置 · 待测试" : pending_[index] ? L"待确认" : L"待配置");
-    for (const auto control : {ToolSelector, ChooseToolPath, LocateTool, InstallTool, ChooseManagerPath, LocateManager,
+    for (const auto control : {ToolSelector, ChooseToolPath, ViewToolPath, InstallTool, ChooseManagerPath, ViewManagerPath,
                               InstallManager, OpenManager, ActivationCode, ToggleMask, Refresh}) enable(control, !busy);
     enable(Launch, !busy && static_cast<bool>(installed_));
     enable(Acquire, !busy && hasCode);
@@ -778,11 +778,34 @@ void Application::locate(Tool tool) {
     notice(L"已定位应用程序。");
 }
 
-void Application::selectPath(Tool tool) {
-    if (tool == selected() && installed_) {
-        MessageBoxW(window_, installed_.path.c_str(), L"已安装位置", MB_OK | MB_ICONINFORMATION);
-        return;
+void Application::viewPath(Tool tool) {
+    const auto& installation = tool == Tool::Switch ? manager_ : installed_;
+    const auto path = installation ? installation.path : toolInfo(tool).configurablePath ? destination(tool) : fs::path{};
+    const auto details = path.empty() ? std::wstring(L"未检测到安装位置。") : path.wstring();
+    const auto name = std::wstring(toolInfo(tool).name) + (installation ? L" 安装路径" : L" 安装位置");
+    const TASKDIALOG_BUTTON actions[]{{100, L"选择已安装程序"}, {101, L"打开文件夹"}};
+    TASKDIALOGCONFIG request{};
+    request.cbSize = sizeof(request);
+    request.hwndParent = window_;
+    request.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+    request.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+    request.pszWindowTitle = L"查看路径";
+    request.pszMainInstruction = name.c_str();
+    request.pszContent = details.c_str();
+    request.cButtons = installation ? static_cast<UINT>(std::size(actions)) : 1;
+    request.pButtons = actions;
+    request.nDefaultButton = IDCLOSE;
+    int action = 0;
+    if (FAILED(TaskDialogIndirect(&request, &action, nullptr, nullptr))) {
+        notice(L"无法打开路径信息窗口。");
+    } else if (action == 100) {
+        locate(tool);
+    } else if (action == 101 && !openShell(path.wstring())) {
+        notice(L"无法打开安装目录。");
     }
+}
+
+void Application::selectPath(Tool tool) {
     const auto path = chooseDirectory(window_, destination(tool).parent_path());
     if (path.empty()) return;
     if (!usableInstallPath(path, toolInfo(tool).requiredSpace)) {
@@ -1076,8 +1099,8 @@ void Application::command(Control control, unsigned notification) {
         switch (control) {
     case Launch: launch(selected(), installed_); break;
     case OpenManager: launch(Tool::Switch, manager_); break;
-    case LocateTool: locate(selected()); break;
-    case LocateManager: locate(Tool::Switch); break;
+    case ViewToolPath: viewPath(selected()); break;
+    case ViewManagerPath: viewPath(Tool::Switch); break;
     case ChooseToolPath: selectPath(selected()); break;
     case ChooseManagerPath: selectPath(Tool::Switch); break;
     case InstallTool: install(selected()); break;
@@ -1099,7 +1122,7 @@ void Application::command(Control control, unsigned notification) {
             storePending_[static_cast<unsigned>(Tool::Claude)] = false;
             finishClaudeSetup();
         } else {
-            notice(L"检测已刷新。");
+            notice(L"已重新检测安装状态。");
         }
         break;
     default: break;
