@@ -19,7 +19,7 @@ struct ToolInfo {
     std::wstring_view name;
     std::string_view id;
     std::wstring_view folder;
-    std::array<std::wstring_view, 3> executables;
+    std::array<std::wstring_view, 4> executables;
     bool configurablePath;
     std::uint64_t requiredSpace;
 };

@@ -294,6 +294,19 @@ void testUninstallRoutes(const fs::path& folder) {
             "Checking an uninstall route changed a program file");
 }
 
+void testCodeBuddyInstallation(const fs::path& folder) {
+    const auto directory = folder / L"workbuddy-installation";
+    const auto current = directory / L"WorkBuddy Code CN.exe";
+    const auto legacy = directory / L"CodeBuddy CN.exe";
+    writeFileAtomic(legacy, "test executable");
+    require(detectInstallation(Tool::CodeBuddy, directory).executable == legacy,
+            "A previous CodeBuddy installation was not detected");
+    writeFileAtomic(current, "test executable");
+    require(detectInstallation(Tool::CodeBuddy, directory).executable == current &&
+                detectExecutable(Tool::CodeBuddy, current).executable == current,
+            "The official WorkBuddy Code CN executable was not detected");
+}
+
 void testDemoService(const fs::path& folder) {
     constexpr wchar_t headers[] = L"Content-Type: application/json\r\n";
     const auto invalid = demoRequest(L"/activate", headers, R"({"activation_code":"wrong","tool":"codex"})");
@@ -328,6 +341,7 @@ int main() {
         testClaudeDesktopGateway(folder.path);
         testClaudeCodeGateway(folder.path);
         testUninstallRoutes(folder.path);
+        testCodeBuddyInstallation(folder.path);
         testDemoService(folder.path / L"demo-credentials");
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;

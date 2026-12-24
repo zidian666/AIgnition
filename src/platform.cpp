@@ -22,7 +22,8 @@ constexpr std::array<ToolInfo, harnessCount + 1> tools{{
     {L"Claude Desktop", "claude-desktop", L"Claude Desktop", {L"Claude.exe", {}, {}}, false, 0},
     {L"Claude Code", "claude-code", L"Claude Code", {L"claude.exe", {}, {}}, true, 800 * MiB},
     {L"DeepSeek Harness", "dsh", L"DeepSeek Harness", {L"DeepSeek Harness.exe", {}, {}}, true, 2500 * MiB},
-    {L"CodeBuddy IDE", "codebuddy-ide", L"CodeBuddy IDE", {L"CodeBuddy.exe", L"CodeBuddy CN.exe", L"WorkBuddy Code.exe"}, true, 1800 * MiB},
+    {L"CodeBuddy IDE", "codebuddy-ide", L"CodeBuddy IDE",
+     {L"WorkBuddy Code CN.exe", L"CodeBuddy.exe", L"CodeBuddy CN.exe", L"WorkBuddy Code.exe"}, true, 1800 * MiB},
     {L"CC Switch", "cc-switch", L"CC Switch", {L"cc-switch.exe", {}, {}}, true, 300 * MiB},
 }};
 
