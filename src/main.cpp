@@ -37,7 +37,9 @@ constexpr COLORREF green = RGB(28, 168, 43);
 constexpr COLORREF amber = RGB(245, 161, 0);
 constexpr COLORREF gray = RGB(155, 163, 174);
 constexpr COLORREF red = RGB(207, 53, 53);
+constexpr int buttonCornerRadius = 5;
 constexpr int modelCornerRadius = 12;
+constexpr int modelCornerOverlap = 9;
 constexpr int modelInset = 12;
 constexpr int modelButtonGap = 10;
 constexpr int confirmModelWidth = 102;
@@ -200,6 +202,9 @@ private:
     static LRESULT CALLBACK selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR context);
     void drawSelector(HDC dc) const;
     void drawButton(const DRAWITEMSTRUCT& item) const;
+    void drawModelPicker(HDC dc, const RECT& frame) const;
+    void blendModelCorner(HDC dc, const RECT& frame) const;
+    int modelFooterTop(int height) const;
     void drawStatus(const DRAWITEMSTRUCT& item) const;
     void drawChoice(const DRAWITEMSTRUCT& item) const;
 
@@ -273,7 +278,7 @@ LRESULT CALLBACK Application::modelDispatch(HWND window, UINT message, WPARAM w,
             const auto dc = message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(w);
             RECT frame{};
             GetClientRect(window, &frame);
-            roundedBox(dc, frame, self->px(modelCornerRadius), background, modelBorder);
+            self->drawModelPicker(dc, frame);
             if (message == WM_PAINT) EndPaint(window, &paint);
             return 0;
         }
@@ -416,7 +421,10 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
         switch (item.CtlType) {
-        case ODT_BUTTON: drawButton(item); return TRUE;
+        case ODT_BUTTON:
+            drawButton(item);
+            if (item.CtlID == Configure && modelChoice_) InvalidateRect(modelWindow_, nullptr, FALSE);
+            return TRUE;
         case ODT_STATIC: drawStatus(item); return TRUE;
         case ODT_COMBOBOX: drawChoice(item); return TRUE;
         default: break;
@@ -523,7 +531,7 @@ void Application::createControls() {
     modelWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, modelWindowClass, L"选择模型", WS_POPUP | WS_CLIPCHILDREN,
                                    0, 0, 0, 0, window_, nullptr, instance_, this);
     if (modelWindow_) {
-        create(ModelList, WC_LISTVIEWW, L"模型列表", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER, 0, modelWindow_);
+        create(ModelList, WC_LISTVIEWW, L"模型列表", WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER, 0, modelWindow_);
         ListView_SetExtendedListViewStyle(get(ModelList), LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         LVCOLUMNW modelColumn{};
         modelColumn.mask = LVCF_WIDTH;
@@ -781,7 +789,7 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
         color = pressed ? RGB(0, 74, 157) : accent;
     }
     FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    if (id != ToggleMask) roundedBox(item.hDC, item.rcItem, px(5), fill, outline);
+    if (id != ToggleMask) roundedBox(item.hDC, item.rcItem, px(buttonCornerRadius), fill, outline);
 
     if (id == ToggleMask) {
         const auto x = static_cast<float>((item.rcItem.left + item.rcItem.right) / 2);
@@ -1340,6 +1348,77 @@ void Application::finishGatewayConfiguration() {
     synchronizeConfig();
 }
 
+int Application::modelFooterTop(int height) const {
+    return std::max(px(modelInset), height - px(72));
+}
+
+void Application::drawModelPicker(HDC dc, const RECT& frame) const {
+    const int radius = px(modelCornerRadius);
+    const int stroke = std::max(2, radius / 3);
+    const int diameter = 2 * std::max(1, radius - stroke);
+    const int dividerY = modelFooterTop(frame.bottom);
+    roundedBox(dc, frame, radius, modelBorder, modelBorder);
+
+    // The rounded interiors leave a divider that joins the outer border at both ends.
+    const auto fill = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+    const auto paintInterior = [&](int top, int bottom) {
+        if (const auto area = CreateRoundRectRgn(stroke, top, frame.right - stroke, bottom, diameter, diameter)) {
+            FillRgn(dc, area, fill);
+            DeleteObject(area);
+        }
+    };
+    paintInterior(stroke, dividerY);
+    paintInterior(dividerY + std::max(1, px(1)), frame.bottom - stroke);
+    blendModelCorner(dc, frame);
+}
+
+void Application::blendModelCorner(HDC dc, const RECT& frame) const {
+    if (!modelChoice_) return;
+    const auto button = get(Configure);
+    RECT buttonBounds{}, overlap{}, clip{};
+    if (!GetWindowRect(button, &buttonBounds) || GetClipBox(dc, &clip) == ERROR) return;
+    MapWindowPoints(HWND_DESKTOP, modelWindow_, reinterpret_cast<POINT*>(&buttonBounds), 2);
+    if (!IntersectRect(&overlap, &frame, &buttonBounds) || !IntersectRect(&overlap, &overlap, &clip)) return;
+
+    const int modelDiameter = 2 * px(modelCornerRadius), buttonDiameter = 2 * px(buttonCornerRadius);
+    const auto modelShape = CreateRoundRectRgn(0, 0, frame.right, frame.bottom, modelDiameter, modelDiameter);
+    const auto buttonShape = CreateRoundRectRgn(buttonBounds.left, buttonBounds.top, buttonBounds.right, buttonBounds.bottom,
+                                               buttonDiameter, buttonDiameter);
+    const auto buffer = CreateCompatibleDC(dc);
+    const auto bitmap = CreateCompatibleBitmap(dc, overlap.right - overlap.left, overlap.bottom - overlap.top);
+    if (modelShape && buttonShape && buffer && bitmap) {
+        const auto previous = SelectObject(buffer, bitmap);
+        DRAWITEMSTRUCT item{};
+        item.CtlID = Configure;
+        item.hwndItem = button;
+        item.hDC = buffer;
+        item.rcItem = buttonBounds;
+        OffsetRect(&item.rcItem, -overlap.left, -overlap.top);
+        if (!IsWindowEnabled(button)) item.itemState |= ODS_DISABLED;
+        if (SendMessageW(button, BM_GETSTATE, 0, 0) & BST_PUSHED) item.itemState |= ODS_SELECTED;
+        if (GetFocus() == button) item.itemState |= ODS_FOCUS;
+        if (SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) item.itemState |= ODS_NOFOCUSRECT;
+        drawButton(item);
+
+        const auto add = [](int top, int bottom) { return std::min(255, top + bottom); };
+        for (LONG y = overlap.top; y < overlap.bottom; ++y) {
+            for (LONG x = overlap.left; x < overlap.right; ++x) {
+                if (!PtInRegion(modelShape, x, y) || !PtInRegion(buttonShape, x, y)) continue;
+                const auto top = GetPixel(dc, x, y);
+                const auto bottom = GetPixel(buffer, x - overlap.left, y - overlap.top);
+                if (top == CLR_INVALID || bottom == CLR_INVALID) continue;
+                SetPixelV(dc, x, y, RGB(add(GetRValue(top), GetRValue(bottom)), add(GetGValue(top), GetGValue(bottom)),
+                                         add(GetBValue(top), GetBValue(bottom))));
+            }
+        }
+        SelectObject(buffer, previous);
+    }
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
+    DeleteObject(buttonShape);
+    DeleteObject(modelShape);
+}
+
 void Application::positionModelPicker() {
     if (!modelChoice_ || !modelWindow_ || IsIconic(window_)) return;
     RECT anchor{};
@@ -1349,19 +1428,23 @@ void Application::positionModelPicker() {
     if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
     const auto& work = monitor.rcWork;
     const int buttons = px(confirmModelWidth) + px(modelButtonGap) + px(cancelModelWidth);
-    const int listFrame = 2 * GetSystemMetricsForDpi(SM_CXBORDER, dpi_);
     const int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_);
-    const int preferred = 2 * px(modelInset) + std::max(buttons, modelChoice_->columnWidth + listFrame + scrollbar);
+    const int preferred = 2 * px(modelInset) + std::max(buttons, modelChoice_->columnWidth + scrollbar);
     const LONG width = std::min<LONG>(preferred, work.right - work.left);
     const int rows = static_cast<int>(std::clamp<std::size_t>(modelChoice_->available.size(), 3, 7));
     const LONG height = std::min<LONG>(px(88 + rows * 24), work.bottom - work.top);
-    const LONG gap = px(8);
-    const LONG right = anchor.right + gap;
-    const LONG left = anchor.left - width - gap;
-    LONG x = right;
-    if (right + width > work.right) x = left >= work.left ? left : std::clamp(right, work.left, work.right - width);
-    const LONG y = std::clamp(anchor.top, work.top, work.bottom - height);
+    const LONG overlap = px(modelCornerOverlap);
+    const auto fit = [&](LONG nearEdge, LONG farEdge, LONG start, LONG end, LONG length) {
+        const LONG forward = farEdge - overlap;
+        const LONG back = nearEdge + overlap - length;
+        if (forward >= start && forward + length <= end) return forward;
+        if (back >= start && back + length <= end) return back;
+        return std::clamp(forward, start, end - length);
+    };
+    const LONG x = fit(anchor.left, anchor.right, work.left, work.right, width);
+    const LONG y = fit(anchor.top, anchor.bottom, work.top, work.bottom, height);
     SetWindowPos(modelWindow_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    InvalidateRect(modelWindow_, nullptr, FALSE);
 }
 
 void Application::measureModelColumn() {
@@ -1380,7 +1463,7 @@ void Application::layoutModelPicker() {
     GetClientRect(modelWindow_, &client);
     const int inset = px(modelInset), gap = px(modelButtonGap);
     const int edge = client.right - inset, width = std::max(0, edge - inset);
-    const int footer = std::max(inset, static_cast<int>(client.bottom) - px(72));
+    const int footer = modelFooterTop(client.bottom);
     const bool separateStatus = modelStatusFits(client.right);
     const int warningWidth = separateStatus ? px(modelWarningWidth) : width;
     const auto placeModel = [&](Control id, int x, int y, int w, int h) {
