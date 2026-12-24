@@ -34,7 +34,7 @@ public:
     using UserError::UserError;
 };
 
-std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery) {
+std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery, bool loopback = false) {
     if (address.empty() || address.size() > 4096 || address.find_first_of(L"\\#") != address.npos ||
         std::any_of(address.begin(), address.end(), [](wchar_t c) { return c <= 0x20 || c == 0x7f; })) {
         return std::nullopt;
@@ -44,11 +44,12 @@ std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery) {
     parts.dwSchemeLength = parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength =
         parts.dwUserNameLength = parts.dwPasswordLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(address.data(), static_cast<DWORD>(address.size()), 0, &parts) ||
-        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength ||
+        parts.nScheme != (loopback ? INTERNET_SCHEME_HTTP : INTERNET_SCHEME_HTTPS) || !parts.dwHostNameLength ||
         parts.dwUserNameLength || parts.dwPasswordLength || (!allowQuery && parts.dwExtraInfoLength)) {
         return std::nullopt;
     }
     Url result{std::wstring(parts.lpszHostName, parts.dwHostNameLength), L"/", parts.nPort};
+    if (loopback && result.host != L"127.0.0.1") return std::nullopt;
     if (parts.dwUrlPathLength) result.path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.dwExtraInfoLength) result.path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
     return result;
@@ -63,10 +64,10 @@ void checkHttp(BOOL succeeded) {
 }
 
 DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring_view headers,
-               std::string_view body, bool download, std::uint64_t limit, const auto& receive) {
-    const auto url = parseUrl(address, download);
+               std::string_view body, bool download, std::uint64_t limit, const auto& receive, bool loopback = false) {
+    const auto url = parseUrl(address, download, loopback);
     if (!url) throw UserError(L"服务地址必须是有效的 HTTPS 地址。");
-    const DWORD access = download ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    const DWORD access = download || loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
     const Internet session(WinHttpOpen(L"AI-Access-Assistant/0.1", access,
                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     checkHttp(session.handle != nullptr);
@@ -76,7 +77,7 @@ DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring
     const std::wstring verb(method);
     const Internet request(WinHttpOpenRequest(connection, verb.c_str(), url->path.c_str(),
                                                nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                               WINHTTP_FLAG_SECURE));
+                                               loopback ? 0 : WINHTTP_FLAG_SECURE));
     checkHttp(request.handle != nullptr);
     DWORD redirects = download ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
                                : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -119,6 +120,18 @@ Response httpsRequest(std::wstring_view method, std::wstring_view url, std::wstr
         result.body.append(chunk);
         return true;
     });
+    return result;
+}
+
+Response loopbackPost(unsigned short port, std::wstring_view path, std::wstring_view headers,
+                      std::string_view body, std::size_t limit) {
+    if (!path.starts_with(L'/')) throw UserError(L"本机演示服务路径无效。");
+    const auto url = L"http://127.0.0.1:" + std::to_wstring(port) + std::wstring(path);
+    Response result{};
+    result.status = transfer(L"POST", url, headers, body, false, limit, [&](std::string_view chunk) {
+        result.body.append(chunk);
+        return true;
+    }, true);
     return result;
 }
 

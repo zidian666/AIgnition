@@ -34,6 +34,8 @@ Claude Code 使用 Anthropic 签名的 Windows x64 可执行文件，支持选�
 
 ## 激活接口
 
+未设置激活接口时，助手内置的 HTTP 服务提供本机演示。输入激活码 `AI-DEMO-2026`，服务按当前工具返回演示 API 地址、Key、协议和模型。「测试连接」会请求本机网关并收到固定的演示响应。服务仅监听 `127.0.0.1:17487`，由助手启动并随助手退出。
+
 把完整 HTTPS 接口地址写入 EXE 同目录的 UTF-8 `activation-endpoint.txt`，也可以通过环境变量 `AI_ACCESS_ACTIVATION_URL` 提供。环境变量优先。接口地址应是最终地址，激活和推理请求都会校验 TLS 证书。
 
 助手发送 `POST` 请求，使用 `Content-Type: application/json`。

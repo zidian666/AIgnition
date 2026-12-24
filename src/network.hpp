@@ -28,6 +28,8 @@ struct Response {
 bool validHttpsUrl(std::wstring_view url, bool allowQuery = false);
 Response httpsRequest(std::wstring_view method, std::wstring_view url,
                       std::wstring_view headers, std::string_view body, std::size_t limit);
+Response loopbackPost(unsigned short port, std::wstring_view path, std::wstring_view headers,
+                      std::string_view body, std::size_t limit);
 void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit);
 bool directEndpointReachable(std::wstring_view url);
 std::string readFile(const fs::path& path, std::size_t limit);

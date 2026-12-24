@@ -1,4 +1,5 @@
 #include "configuration.hpp"
+#include "demo.hpp"
 #include "installer.hpp"
 
 #include <commctrl.h>
@@ -712,6 +713,13 @@ void Application::refresh() {
         config_.reset();
         notice(L"无法读取本地配置，请重新获取。");
     }
+    if (config_ && isDemoGateway(*config_)) {
+        try {
+            startDemoServer();
+        } catch (const UserError& error) {
+            notice(error.message());
+        }
+    }
     synchronizeConfig();
     redraw();
 }
@@ -932,7 +940,8 @@ void Application::finishJob() {
                 InvalidateRect(get(ToggleMask), nullptr, FALSE);
             }
             synchronizeConfig();
-            notice(L"已获取 API 配置，Key 已加密保存。");
+            notice(config_ && isDemoGateway(*config_) ? L"已获取本机演示 API 配置，Key 已加密保存。" :
+                                                       L"已获取 API 配置，Key 已加密保存。");
             break;
         case Job::Install:
             if (result.install && result.install->external) {
@@ -963,7 +972,8 @@ void Application::finishJob() {
         case Job::Test:
             synchronizeConfig();
             verified_[static_cast<unsigned>(jobTool_)] = applied_;
-            notice(applied_ ? L"API 地址、协议和模型已通过连接测试。" : L"网关已响应，本地配置有变动，请重新配置。");
+            notice(!applied_ ? L"网关已响应，本地配置有变动，请重新配置。" :
+                config_ && isDemoGateway(*config_) ? L"本机演示网关已通过连接测试。" : L"API 地址、协议和模型已通过连接测试。");
             break;
         case Job::Launch: {
             const auto outcome = *result.launch;

@@ -1,4 +1,5 @@
 #include "gateway.hpp"
+#include "demo.hpp"
 
 #include <wincrypt.h>
 #include <nlohmann/json.hpp>
@@ -112,7 +113,8 @@ GatewayConfig parseGatewayConfig(Tool tool, std::string_view body) {
     if ((tool == Tool::Claude || tool == Tool::ClaudeCode) && config.auth != "bearer") {
         throw UserError(L"通过 CC Switch 导入 Claude 配置请使用 Bearer 鉴权。");
     }
-    config.baseUrl = normalizeBaseUrl(getString(json, "base_url"), config.protocol);
+    config.baseUrl = getString(json, "base_url");
+    if (!isDemoGateway(config)) config.baseUrl = normalizeBaseUrl(std::move(config.baseUrl), config.protocol);
     if (const auto expiry = json.find("expires_at"); expiry != json.end() && !expiry->is_null()) {
         if (!expiry->is_number_integer()) throw UserError(L"服务返回的失效时间无效。");
         config.expiresAt = expiry->get<std::int64_t>();
@@ -126,11 +128,11 @@ GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode) 
     if (code.empty()) throw UserError(L"请输入激活码。");
     if (code.size() > 2048) throw UserError(L"激活码过长。");
     const auto endpoint = activationEndpoint();
-    if (endpoint.empty()) throw UserError(L"尚未设置激活接口。请在程序旁提供 activation-endpoint.txt。");
     const auto request = Json{{"activation_code", code}, {"tool", toolInfo(tool).id}, {"client_version", "0.1.0"}}.dump();
     SecureZeroMemory(code.data(), code.size());
-    const auto response = httpsRequest(L"POST", endpoint, L"Content-Type: application/json\r\nAccept: application/json\r\n",
-                                       request, limit);
+    constexpr wchar_t headers[] = L"Content-Type: application/json\r\nAccept: application/json\r\n";
+    const auto response = endpoint.empty() ? demoRequest(L"/activate", headers, request) :
+                                             httpsRequest(L"POST", endpoint, headers, request, limit);
     checkStatus(response.status, true);
     auto config = parseGatewayConfig(tool, response.body);
     if (config.expired()) throw UserError(L"服务返回的 API Key 已到期。");
@@ -221,7 +223,10 @@ void testConnection(const GatewayConfig& config) {
             body["max_completion_tokens"] = 16;
         }
     }
-    const auto result = httpsRequest(L"POST", wide(inferenceUrl(config)), headers, body.dump(), limit);
+    const auto url = wide(inferenceUrl(config));
+    const auto request = body.dump();
+    const auto result = isDemoGateway(config) ? demoInferenceRequest(url, headers, request) :
+                                                httpsRequest(L"POST", url, headers, request, limit);
     checkStatus(result.status, false);
     const auto data = Json::parse(result.body, nullptr, false);
     const char* contentField = responses ? "output" : config.protocol == "anthropic" ? "content" : "choices";

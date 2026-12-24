@@ -1,4 +1,5 @@
 #include "configuration.hpp"
+#include "demo.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -293,6 +294,27 @@ void testUninstallRoutes(const fs::path& folder) {
             "Checking an uninstall route changed a program file");
 }
 
+void testDemoService(const fs::path& folder) {
+    constexpr wchar_t headers[] = L"Content-Type: application/json\r\n";
+    const auto invalid = demoRequest(L"/activate", headers, R"({"activation_code":"wrong","tool":"codex"})");
+    require(invalid.status == 401, "The demo accepted an invalid activation code");
+    for (unsigned index = 0; index < harnessCount; ++index) {
+        const auto tool = static_cast<Tool>(index);
+        const auto request = Json{{"activation_code", "AI-DEMO-2026"}, {"tool", toolInfo(tool).id}}.dump();
+        const auto response = demoRequest(L"/activate", headers, request);
+        require(response.status == 200, "Demo activation failed for a supported tool");
+        const auto config = parseGatewayConfig(tool, response.body);
+        require(isDemoGateway(config), "Demo activation returned a non-demo gateway");
+        testConnection(config);
+        saveConfiguration(tool, config, folder);
+        const auto reloaded = loadConfiguration(tool, folder);
+        require(reloaded && reloaded->key == config.key && reloaded->baseUrl == config.baseUrl,
+                "A demo credential could not be reloaded from the vault");
+        const auto denied = demoInferenceRequest(wide(inferenceUrl(config)), headers, "{}");
+        require(denied.status == 401, "The demo endpoint accepted an unauthenticated inference request");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +328,7 @@ int main() {
         testClaudeDesktopGateway(folder.path);
         testClaudeCodeGateway(folder.path);
         testUninstallRoutes(folder.path);
+        testDemoService(folder.path / L"demo-credentials");
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {

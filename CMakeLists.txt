@@ -29,6 +29,7 @@ endif()
 add_library(ai_core STATIC
     src/platform.cpp
     src/network.cpp
+    src/demo.cpp
     src/gateway.cpp
     src/installer.cpp
     src/configuration.cpp
@@ -36,7 +37,7 @@ add_library(ai_core STATIC
 target_include_directories(ai_core PUBLIC src)
 target_compile_definitions(ai_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_link_libraries(ai_core PUBLIC comdlg32 ole32 shell32 version advapi32 uuid
-    winhttp crypt32 bcrypt wintrust nlohmann_json::nlohmann_json)
+    winhttp crypt32 bcrypt wintrust ws2_32 nlohmann_json::nlohmann_json)
 
 add_executable(AiAccessAssistant WIN32 src/main.cpp src/windows.rc)
 target_link_libraries(AiAccessAssistant PRIVATE ai_core comctl32 dwmapi gdiplus)
