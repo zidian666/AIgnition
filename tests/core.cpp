@@ -205,6 +205,36 @@ void testClaudeDeployment(const fs::path& folder) {
             "Claude setup changed files after finding invalid settings");
 }
 
+void testClaudeDesktopGateway(const fs::path& folder) {
+    const auto local = folder / L"DesktopGateway";
+    const auto library = local / L"Claude-3p" / L"configLibrary";
+    const auto meta = library / L"_meta.json";
+    const auto path = library / L"target.json";
+    const auto gateway = parseGatewayConfig(Tool::Claude,
+        payload("anthropic", "https://gateway.invalid", "claude-sonnet-test"));
+    Json profile{{"inferenceProvider", "gateway"}, {"inferenceGatewayBaseUrl", gateway.baseUrl},
+                 {"inferenceGatewayApiKey", gateway.key}, {"inferenceModels", {gateway.model}},
+                 {"disableDeploymentModeChooser", false}, {"managedMcpServers", Json::array()}};
+    writeFileAtomic(path, profile.dump());
+    require(!finalizeClaudeDesktopGateway(local, gateway), "A profile without an active selection was edited");
+    writeFileAtomic(meta, R"({"appliedId":"other"})");
+    require(!finalizeClaudeDesktopGateway(local, gateway), "An inactive gateway profile was edited");
+    writeFileAtomic(meta, R"({"appliedId":"target"})");
+    auto differentKey = gateway;
+    differentKey.key = "different";
+    require(!finalizeClaudeDesktopGateway(local, differentKey), "A different active gateway was edited");
+    require(readFile(path, 4096) == profile.dump(), "A nonmatching profile was changed");
+
+    require(finalizeClaudeDesktopGateway(local, gateway), "The matching gateway was not finalized");
+    profile["disableDeploymentModeChooser"] = true;
+    require(Json::parse(readFile(path, 4096)) == profile, "Finalizing did not preserve other profile settings");
+    writeFileAtomic(path, profile.dump());
+    require(finalizeClaudeDesktopGateway(local, gateway) && readFile(path, 4096) == profile.dump(),
+            "An already finalized profile was rewritten");
+    require(!fs::exists(local / L"Claude") && !fs::exists(library.parent_path() / L"claude_desktop_config.json"),
+            "Finalizing the gateway unexpectedly modified install-time settings");
+}
+
 } // namespace
 
 int main() {
@@ -215,6 +245,7 @@ int main() {
         testDesktopConfigurationDetection(folder.path);
         testCodeBuddyRestore(folder.path);
         testClaudeDeployment(folder.path);
+        testClaudeDesktopGateway(folder.path);
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {

@@ -104,6 +104,7 @@ private:
     void launch(Tool tool, const Installation& installation, std::wstring guidance = {});
     void install(Tool tool);
     void finishClaudeSetup();
+    void finishGatewayConfiguration();
     void acquire();
     void configure();
     void test();
@@ -840,10 +841,20 @@ void Application::onTimer() {
         else if (installing == tool) notice(L"已检测到桌面应用安装完成。");
     }
     if (config_ && pending_[index]) {
-        synchronizeConfig();
-        if (applied_) {
+        try {
+            finishGatewayConfiguration();
+            if (applied_) {
+                redraw();
+                notice(L"配置已生效。请完全退出应用后再启动。");
+            }
+        } catch (const UserError& error) {
+            pending_[index] = false;
             redraw();
-            notice(L"配置已生效。需要时请完全退出桌面应用后再启动。");
+            notice(error.message());
+        } catch (const std::exception&) {
+            pending_[index] = false;
+            redraw();
+            notice(L"无法完成配置。请检查配置文件权限或格式后重新点击「配置」。");
         }
     }
     if (config_ && config_->expired() && IsWindowEnabled(get(Test))) redraw();
@@ -961,12 +972,18 @@ void Application::acquire() {
     });
 }
 
+void Application::finishGatewayConfiguration() {
+    if (config_ && selected() == Tool::Claude) finalizeClaudeDesktopGateway(localAppData(), *config_);
+    synchronizeConfig();
+}
+
 void Application::configure() {
     if (!config_ || config_->expired()) {
         notice(L"请先获取有效的 API 配置。");
         return;
     }
     const auto tool = selected();
+    if (tool == Tool::Claude) finishGatewayConfiguration();
     if (tool == Tool::CodeBuddy) {
         if (!applied_) applyCodeBuddy(*config_, codeBuddyModels(), appDataDirectory());
         synchronizeConfig();

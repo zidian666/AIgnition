@@ -138,7 +138,8 @@ bool codexMatches(const fs::path& path, const GatewayConfig& config) {
     return model == config.model && base == config.baseUrl && token == config.key;
 }
 
-bool claudeMatches(const fs::path& local, const GatewayConfig& config) {
+bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, bool finalize) {
+    if (local.empty() || config.expired()) return false;
     const auto library = local / L"Claude-3p" / L"configLibrary";
     const auto meta = library / L"_meta.json";
     if (!fs::exists(meta)) return false;
@@ -146,17 +147,26 @@ bool claudeMatches(const fs::path& local, const GatewayConfig& config) {
     if (active.empty() || active.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != active.npos) {
         return false;
     }
-    const auto profile = readJson(library / wide(active + ".json"));
+    const auto path = library / wide(active + ".json");
+    if (!fs::exists(path)) return false;
+    auto profile = readJson(path);
     if (profile.value("inferenceProvider", std::string{}) != "gateway" ||
+        profile.value("inferenceGatewayAuthScheme", std::string("bearer")) != config.auth ||
         profile.value("inferenceGatewayBaseUrl", std::string{}) != config.baseUrl ||
         profile.value("inferenceGatewayApiKey", std::string{}) != config.key) return false;
     const auto models = profile.find("inferenceModels");
     if (models == profile.end() || !models->is_array()) return false;
-    return std::any_of(models->begin(), models->end(), [&](const Json& model) {
+    const bool modelMatches = std::any_of(models->begin(), models->end(), [&](const Json& model) {
         const auto name = model.is_string() ? model.get<std::string>() :
                           model.is_object() ? model.value("name", std::string{}) : std::string{};
         return name == config.model || "anthropic/" + name == config.model;
     });
+    if (!modelMatches) return false;
+    if (profile.contains("disableDeploymentModeChooser") && profile.at("disableDeploymentModeChooser") == true) return true;
+    if (!finalize || readJson(meta).value("appliedId", std::string{}) != active || readJson(path) != profile) return false;
+    profile["disableDeploymentModeChooser"] = true;
+    writeFileAtomic(path, profile.dump(2) + "\n");
+    return true;
 }
 
 fs::path homeWithOverride(const wchar_t* variable, const wchar_t* folder) {
@@ -250,7 +260,7 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
     try {
         switch (tool) {
         case Tool::Codex: return codexMatches(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config);
-        case Tool::Claude: return claudeMatches(localAppData(), config);
+        case Tool::Claude: return claudeDesktopGateway(localAppData(), config, false);
         case Tool::DeepSeek: return deepSeekMatches(homeWithOverride(L"DSH_HOME", L".dsh"), config);
         case Tool::CodeBuddy: {
             const auto path = codeBuddyModels();
@@ -268,6 +278,10 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
         return false;
     }
     return false;
+}
+
+bool finalizeClaudeDesktopGateway(const fs::path& local, const GatewayConfig& config) {
+    return claudeDesktopGateway(local, config, true);
 }
 
 void prepareClaudeDeployment(const fs::path& local) {

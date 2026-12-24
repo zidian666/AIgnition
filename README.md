@@ -24,7 +24,7 @@ ctest --test-dir build --output-on-failure
 
 CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他模型和设置。若该条目已被用户修改，界面会提示先检查冲突。通过 CC Switch 导入的配置使用 CC Switch 切回原供应商，或在 DeepSeek 的管理页移除该供应商。Codex 检测到现有登录时会提示先在 CC Switch 开启保留官方登录。
 
-助手确认 Claude Desktop 安装完成后，会在当前用户的 Claude 本地配置中合并 `"deploymentMode": "3p"`。官方安装器和 Microsoft Store 安装都适用。第三方推理还需要应用有效的网关配置。Claude 已运行时，完全退出后再打开。
+助手确认 Claude Desktop 安装完成后，会在当前用户的 Claude 本地配置中合并 `"deploymentMode": "3p"`。官方安装器和 Microsoft Store 安装都适用。通过 CC Switch 启用网关后，助手会核对当前选中的网关地址、Key 和模型，再把 `"disableDeploymentModeChooser": true` 合并到该网关配置里。Claude 已运行时，完全退出后再打开。
 
 安装包下载和商店入口检测都使用 WinHTTP 直连。官方渠道不可达时，界面显示「普通网络不能下载」。商店页面可达代表入口可打开，实际安装结果以 Windows 商店为准。
 
