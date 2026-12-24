@@ -17,8 +17,8 @@ namespace {
 
 constexpr std::uint64_t MiB = 1024 * 1024;
 constexpr wchar_t codeBuddyUrl[] =
-    L"https://download.codebuddy.cn/aiide/win32-x64-user/CodeBuddy-win32-x64-user-4.12.4.43368774-62ef1801-cn.exe";
-constexpr auto codeBuddyHash = "849dc688336da8d79f12faef59fedc12a29935ecd922bdadb53e7591b4c9e3c9";
+    L"https://download.codebuddy.cn/aiide/win32-x64-user/WorkBuddyCode-win32-x64-user-5.1.0.46905490-03118aa3-cn.exe";
+constexpr auto codeBuddyHash = "20bfe2551c933121ad6ab30a24ba906e5b028f07801b1fefd587994345d77654";
 constexpr wchar_t ccSwitchUrl[] =
     L"https://github.com/farion1231/cc-switch/releases/download/v4.0.60/CC-Switch-v4.0.60-Windows-Portable.zip";
 constexpr auto ccSwitchHash = "dbb039d205b5f53716e15f99ed3c5e78629b563ca9d33c78e7943cc629e930f0";
