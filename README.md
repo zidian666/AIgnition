@@ -30,7 +30,7 @@ CodeBuddy 的「恢复配置」还原助手改动的模型条目，保留其他�
 
 Claude Code 使用 Anthropic 签名的 Windows x64 可执行文件，支持选择安装目录。通过 CC Switch 应用网关后，助手核对 CLI 用户设置，再在 `~/.claude.json` 中合并 `"hasCompletedOnboarding": true`。启动时选择项目目录，助手会在新终端打开 Claude Code。
 
-安装包下载和商店入口检测都使用 WinHTTP 直连。官方渠道不可达时，界面显示「普通网络不能下载」。商店页面可达代表入口可打开，实际安装结果以 Windows 商店为准。
+安装包下载和商店入口检测都使用 WinHTTP 直连。Claude Code 官方直链不可达时，尝试 npm 官方仓库和 npmmirror 镜像。助手用 Windows 自带的 tar 提取可执行文件，并检查 Anthropic 的数字签名。所有下载渠道不可达时，界面显示「普通网络不能下载」。商店页面可达代表入口可打开，实际安装结果以 Windows 商店为准。
 
 ## 激活接口
 
