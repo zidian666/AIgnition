@@ -266,6 +266,31 @@ void testClaudeCodeGateway(const fs::path& folder) {
             "An already completed onboarding file was rewritten");
 }
 
+void testUninstallRoutes(const fs::path& folder) {
+    const auto portable = folder / L"uninstall-routing";
+    const auto switchExe = portable / L"cc-switch.exe";
+    const auto marker = portable / L"portable.ini";
+    const auto claudeExe = portable / L"claude.exe";
+    writeFileAtomic(switchExe, "test executable");
+    writeFileAtomic(claudeExe, "test executable");
+    const Installation switchApp{portable, switchExe, {}, L"4.0.60"};
+    const Installation cli{portable, claudeExe, {}, {}};
+    const Installation store{portable, {}, L"Test.Package_123!App", {}};
+    require(uninstallRoute(Tool::Codex, store, {}) == UninstallRoute::Windows,
+            "Store apps must use Windows uninstall settings");
+    require(uninstallRoute(Tool::Switch, switchApp, {}) == UninstallRoute::Windows,
+            "CC Switch without a portable marker must use Windows uninstall settings");
+    writeFileAtomic(marker, "portable marker");
+    require(uninstallRoute(Tool::Switch, switchApp, {}) == UninstallRoute::PortableFile,
+            "Portable CC Switch must offer to recycle its executable");
+    require(uninstallRoute(Tool::ClaudeCode, cli, {}) == UninstallRoute::ExternalClaudeCode,
+            "An external CLI must remain managed by its original installation method");
+    require(uninstallRoute(Tool::ClaudeCode, cli, claudeExe) == UninstallRoute::PortableFile,
+            "The assistant-managed CLI must offer to recycle its executable");
+    require(readFile(marker, 64) == "portable marker" && fs::exists(switchExe) && fs::exists(claudeExe),
+            "Checking an uninstall route changed a program file");
+}
+
 } // namespace
 
 int main() {
@@ -278,6 +303,7 @@ int main() {
         testClaudeDeployment(folder.path);
         testClaudeDesktopGateway(folder.path);
         testClaudeCodeGateway(folder.path);
+        testUninstallRoutes(folder.path);
         std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {

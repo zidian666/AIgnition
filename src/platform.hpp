@@ -34,6 +34,7 @@ struct Installation {
 };
 
 enum class LaunchState { Failed, Requested, Opened };
+enum class UninstallRoute { Windows, PortableFile, ExternalClaudeCode };
 
 struct LaunchResult {
     LaunchState state;
@@ -55,6 +56,9 @@ fs::path chooseDirectory(HWND owner, const fs::path& initialFolder, const wchar_
 bool openShell(const std::wstring& target);
 LaunchResult launchApplication(const Installation& installation, bool openCodex = false);
 LaunchResult launchConsole(const Installation& installation, const fs::path& project);
+UninstallRoute uninstallRoute(Tool tool, const Installation& installation, const fs::path& managedExecutable);
+bool openUninstallSettings(const Installation& installation);
+bool recycleProgramFile(HWND owner, Tool tool, const Installation& installation, const fs::path& managedExecutable);
 std::wstring readPreference(std::wstring_view key);
 bool writePreference(std::wstring_view key, const std::wstring& value);
 std::wstring environment(std::wstring_view name);

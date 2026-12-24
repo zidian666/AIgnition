@@ -127,7 +127,7 @@ bool matchesProduct(Tool tool, std::wstring_view name) {
     return false;
 }
 
-Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view) {
+Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view, const fs::path& executable = {}) {
     HKEY parent = nullptr;
     if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
                       0, KEY_READ | view, &parent) != ERROR_SUCCESS) return {};
@@ -145,6 +145,11 @@ Installation fromUninstallRegistry(Tool tool, HKEY root, REGSAM view) {
             if (const auto at = icon.find_last_of(L','); at != std::wstring::npos) icon.resize(at);
             if (icon.starts_with(L'"') && icon.ends_with(L'"') && icon.size() > 1) icon = icon.substr(1, icon.size() - 2);
             result = detectExecutable(tool, icon);
+        }
+        if (result && !executable.empty() &&
+            !equal(result.executable.lexically_normal().native(), executable.lexically_normal().native())) {
+            result = {};
+            continue;
         }
         if (result) {
             auto version = registryString(parent, key, L"DisplayVersion");
@@ -529,6 +534,55 @@ LaunchResult launchConsole(const Installation& installation, const fs::path& pro
                         GetExitCodeProcess(process.hProcess, &code) && code != 0;
     CloseHandle(process.hProcess);
     return failed ? LaunchResult{LaunchState::Failed, code} : LaunchResult{LaunchState::Opened};
+}
+
+UninstallRoute uninstallRoute(Tool tool, const Installation& installation, const fs::path& managedExecutable) {
+    if (installation.executable.empty() || !installation.appId.empty() ||
+        (tool != Tool::Switch && tool != Tool::ClaudeCode)) return UninstallRoute::Windows;
+    const auto& executable = installation.executable;
+    for (const auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        for (const auto view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+            if (fromUninstallRegistry(tool, root, view, executable)) return UninstallRoute::Windows;
+        }
+    }
+
+    const auto attributes = GetFileAttributesW(executable.c_str());
+    const bool localFile = executable.is_absolute() && GetDriveTypeW(executable.root_path().c_str()) == DRIVE_FIXED &&
+        attributes != INVALID_FILE_ATTRIBUTES && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    if (tool == Tool::Switch) {
+        return localFile && fileExists(installation.path / L"portable.ini") ?
+            UninstallRoute::PortableFile : UninstallRoute::Windows;
+    }
+    const auto nativeLauncher = userHome() / L".local" / L"bin" / L"claude.exe";
+    const auto path = executable.lexically_normal();
+    if (localFile && (equal(path.native(), managedExecutable.lexically_normal().native()) ||
+                      equal(path.native(), nativeLauncher.lexically_normal().native()))) return UninstallRoute::PortableFile;
+    return UninstallRoute::ExternalClaudeCode;
+}
+
+bool openUninstallSettings(const Installation& installation) {
+    if (const auto at = installation.appId.find(L'!'); at != std::wstring::npos && at != 0) {
+        if (openShell(L"ms-settings:appsfeatures-app?" + installation.appId.substr(0, at))) return true;
+    }
+    return openShell(L"ms-settings:appsfeatures");
+}
+
+bool recycleProgramFile(HWND owner, Tool tool, const Installation& installation, const fs::path& managedExecutable) {
+    const auto& path = installation.executable;
+    if (uninstallRoute(tool, installation, managedExecutable) != UninstallRoute::PortableFile ||
+        !detectExecutable(tool, path)) return false;
+    IFileOperation* operation = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation)))) return false;
+    IShellItem* item = nullptr;
+    BOOL aborted = TRUE;
+    const bool removed = SUCCEEDED(operation->SetOwnerWindow(owner)) &&
+        SUCCEEDED(operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)) &&
+        SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+        SUCCEEDED(operation->DeleteItem(item, nullptr)) && SUCCEEDED(operation->PerformOperations()) &&
+        SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted && !fileExists(path);
+    if (item) item->Release();
+    operation->Release();
+    return removed;
 }
 
 std::wstring readPreference(std::wstring_view key) {

@@ -123,11 +123,16 @@ DWORD runAndWait(const fs::path& file, const std::wstring& arguments, bool visib
     return exitCode;
 }
 
+bool reusableSwitchFolder(const fs::path& directory) {
+    return fs::is_regular_file(directory / L"portable.ini") && !fs::exists(directory / L"cc-switch.exe");
+}
+
 void requireEmptyDirectory(const fs::path& destination, Tool tool) {
     if (!usableInstallPath(destination, toolInfo(tool).requiredSpace)) {
         throw UserError(L"安装位置不可写或剩余空间不足，请更改目录。");
     }
-    if (fs::exists(destination) && !fs::is_empty(destination)) {
+    if (fs::exists(destination) && !fs::is_empty(destination) &&
+        !(tool == Tool::Switch && reusableSwitchFolder(destination))) {
         throw UserError(L"请选择空目录，避免覆盖已有程序或项目文件。");
     }
 }
@@ -183,6 +188,12 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination) {
     if (runAndWait(tar, args, false) != 0 || !detectExecutable(Tool::Switch, staging.path / L"cc-switch.exe") ||
         !fs::is_regular_file(staging.path / L"portable.ini")) {
         throw UserError(L"无法解压官方 CC Switch 便携包。");
+    }
+    if (reusableSwitchFolder(destination)) {
+        const auto source = staging.path / L"cc-switch.exe";
+        const auto target = destination / L"cc-switch.exe";
+        if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        throw UserError(L"无法保存 CC Switch，请检查安装位置和文件权限。");
     }
     if (fs::exists(destination) && !fs::is_empty(destination)) {
         throw UserError(L"安装目录已被占用，请重新选择空目录。");
