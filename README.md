@@ -1,6 +1,6 @@
-# AI 接入助手
+# AIgnition
 
-Windows x64 免安装配置助手。固定大小的主窗口有工具、管理工具、激活码和启动四行，支持 ChatGPT 桌面应用中的 Codex、Claude Desktop、Claude Code CLI、DeepSeek Harness 桌面版、CodeBuddy IDE 和腾讯 WorkBuddy。
+Windows x64 免安装配置助手。固定大小的主窗口有工具、管理工具、激活码和启动四行，支持 ChatGPT 桌面应用中的 Codex、Claude Desktop、Claude Code CLI、DeepSeek Harness 桌面版、CodeBuddy IDE 和腾讯 WorkBuddy。升级到 AIgnition 后，可以继续使用已保存的激活码、路径和网关配置。
 
 ## 构建与运行
 
@@ -10,10 +10,10 @@ Windows x64 免安装配置助手。固定大小的主窗口有工具、管理�
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
-.\build\AiAccessAssistant.exe
+.\build\AIgnition.exe
 ```
 
-构建产物为 `build/AiAccessAssistant.exe`。C++ 运行时静态链接，运行助手使用 Windows 自带的组件。解析 JSON 的构建依赖已随源码提供，构建时可以离线。下载桌面应用以及访问网关需要网络。
+构建产物为 `build/AIgnition.exe`。C++ 运行时静态链接，运行助手使用 Windows 自带的组件。解析 JSON 的构建依赖已随源码提供，构建时可以离线。下载桌面应用以及访问网关需要网络。
 
 ## 使用流程
 

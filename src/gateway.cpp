@@ -274,7 +274,7 @@ std::string protect(std::string_view secret) {
     DATA_BLOB input{static_cast<DWORD>(secret.size()),
                     reinterpret_cast<BYTE*>(const_cast<char*>(secret.data()))};
     DATA_BLOB output{};
-    if (!CryptProtectData(&input, L"AI Access Assistant", nullptr, nullptr, nullptr,
+    if (!CryptProtectData(&input, productName, nullptr, nullptr, nullptr,
                           CRYPTPROTECT_UI_FORBIDDEN, &output)) throw UserError(L"Windows 无法加密本地凭证。");
     static constexpr char digits[] = "0123456789abcdef";
     std::string result(output.cbData * 2, '\0');

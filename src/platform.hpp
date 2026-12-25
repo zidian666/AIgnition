@@ -12,6 +12,8 @@ namespace ai {
 
 namespace fs = std::filesystem;
 
+inline constexpr wchar_t productName[] = L"AIgnition";
+
 enum class Tool : unsigned { Codex, Claude, ClaudeCode, DeepSeek, CodeBuddy, WorkBuddy, Switch };
 inline constexpr auto harnessCount = static_cast<unsigned>(Tool::Switch);
 constexpr bool usesLocalModelFile(Tool tool) { return tool == Tool::CodeBuddy || tool == Tool::WorkBuddy; }

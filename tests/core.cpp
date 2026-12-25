@@ -52,7 +52,7 @@ void testGatewayContract() {
     require(claude.baseUrl == "https://example.invalid/anthropic", "Anthropic base was not normalized");
     require(inferenceUrl(claude) == "https://example.invalid/anthropic/v1/messages", "Messages path differs");
     const auto url = utf8(importLink(Tool::Claude, claude, false));
-    require(url.find("app=claude-desktop") != url.npos, "Claude Desktop target differs");
+    require(url.find("app=claude-desktop&name=AIgnition&") != url.npos, "Claude Desktop target or provider name differs");
     require(url.find("apiKey=test-key%2Btest%26value%3D%3F") != url.npos, "Deep link escaping differs");
     require(url.ends_with("&enabled=false"), "Deep link must preserve the user choice");
 
@@ -346,10 +346,14 @@ void testClaudeCodeGateway(const fs::path& folder) {
             "An already completed onboarding file was rewritten");
     auto selection = config;
     selection.chosenModels = {config.model, "two", "three", "four", "five", "six"};
+    auto withLegacyPicker = Json::parse(body);
+    withLegacyPicker["modelPicker"]["options"] = {{{"model", "old-model"}, {"description", "AI 接入助手"}}};
+    writeFileAtomic(settings, withLegacyPicker.dump());
     require(finalizeClaudeCodeGateway(settings, global, selection), "Claude Code did not apply a model list");
     const auto updated = Json::parse(readFile(settings, 4096));
     require(updated["modelPicker"]["options"].size() == 6 && updated["modelPicker"]["options"][5]["model"] == "six" &&
-            updated["language"] == "zh-CN", "Claude Code lost a selected model or unrelated setting");
+            updated["modelPicker"]["options"][5]["description"] == "AIgnition" && updated["language"] == "zh-CN",
+            "Claude Code lost a model or setting, or kept an outdated provider entry");
 }
 
 void testUninstallRoutes(const fs::path& folder) {

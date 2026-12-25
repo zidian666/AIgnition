@@ -12,8 +12,19 @@ namespace {
 
 using Json = nlohmann::json;
 constexpr auto configLimit = 4 * 1024 * 1024;
-constexpr wchar_t providerName[] = L"AI 接入助手";
+constexpr std::string_view previousProviderName = "AI 接入助手";
 enum class GatewayAction { Inspect, Apply, Remove };
+
+bool isManagedProviderName(std::string_view name) {
+    static const auto current = utf8(productName);
+    return name == current || name == previousProviderName;
+}
+
+bool isManagedModelOption(const Json& option) {
+    const auto description = option.find("description");
+    return description != option.end() && description->is_string() &&
+           isManagedProviderName(description->get_ref<const std::string&>());
+}
 
 Json parseObject(std::string_view contents) {
     auto data = Json::parse(contents, nullptr, false);
@@ -210,7 +221,7 @@ bool codexGateway(const fs::path& path, const GatewayConfig& config, GatewayActi
     if (token != config.key) return false;
     const auto ownCatalog = path.parent_path() / L"ai-access-model-catalog.json";
     if (action == GatewayAction::Remove) {
-        if (name != utf8(providerName) && catalog != utf8(ownCatalog.wstring())) return false;
+        if (!isManagedProviderName(name) && catalog != utf8(ownCatalog.wstring())) return false;
         const bool ownCatalogActive = catalog == utf8(ownCatalog.wstring());
         std::vector<Range> owned{providerField, providerTable};
         if (model == config.model) owned.push_back(modelField);
@@ -333,10 +344,7 @@ bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const G
         if (picker != updated.end() && picker->is_object()) {
             auto options = picker->find("options");
             if (options != picker->end() && options->is_array()) {
-                const auto source = utf8(providerName);
-                options->erase(std::remove_if(options->begin(), options->end(), [&](const Json& option) {
-                    return option.is_object() && option.contains("description") && option.at("description") == source;
-                }), options->end());
+                options->erase(std::remove_if(options->begin(), options->end(), isManagedModelOption), options->end());
             }
         }
         updateConfiguration(settings, settingsText, updated.dump(2) + "\n");
@@ -350,14 +358,8 @@ bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const G
         auto& options = picker["options"];
         if (options.is_null()) options = Json::array();
         if (!options.is_array()) throw UserError(L"Claude Code 的模型菜单设置格式有误。");
-        const auto source = utf8(providerName);
-        for (auto option = options.begin(); option != options.end();) {
-            if (option->is_object() && option->contains("description") && (*option)["description"] == source) {
-                option = options.erase(option);
-            } else {
-                ++option;
-            }
-        }
+        options.erase(std::remove_if(options.begin(), options.end(), isManagedModelOption), options.end());
+        const auto source = utf8(productName);
         for (const auto& model : config.chosenModels) {
             const auto found = std::find_if(options.begin(), options.end(), [&](const Json& option) {
                 return option.is_object() && option.contains("model") && option.at("model") == model;
@@ -425,7 +427,7 @@ bool deepSeekGateway(const fs::path& home, const fs::path& patch, const GatewayC
             if (indentation(row) != indent) continue;
             const auto field = trim(lines[row]);
             if (field == "models:") modelsAt = row;
-            if (field.starts_with("displayName:") && yamlScalar(field.substr(12)) == utf8(providerName)) owned = true;
+            if (field.starts_with("displayName:") && isManagedProviderName(yamlScalar(field.substr(12)))) owned = true;
             if (field.starts_with("apiKey:") && yamlScalar(field.substr(7)) == config.key) key = true;
             if (field.starts_with("apiKeyEnv:")) {
                 const auto reference = yamlScalar(field.substr(10));
@@ -564,7 +566,7 @@ std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfter
     }
     const auto app = tool == Tool::ClaudeCode ? "claude" : toolInfo(tool).id;
     const auto link = "ccswitch://v1/import?resource=provider&app=" + std::string(app) +
-        "&name=" + urlencode(utf8(providerName)) + "&endpoint=" + urlencode(config.baseUrl) +
+        "&name=" + urlencode(utf8(productName)) + "&endpoint=" + urlencode(config.baseUrl) +
         "&apiKey=" + urlencode(config.key) + "&model=" + urlencode(config.model) +
         "&apiFormat=" + urlencode(config.protocol) + (enableAfterImport ? "&enabled=true" : "&enabled=false");
     if (link.size() > 16000) throw UserError(L"所获配置太长，无法交给 CC Switch。");

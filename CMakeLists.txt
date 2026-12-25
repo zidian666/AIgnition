@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AiAccessAssistant VERSION 0.1.0 LANGUAGES CXX RC)
+project(AIgnition VERSION 0.1.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,21 +39,21 @@ target_compile_definitions(ai_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_A
 target_link_libraries(ai_core PUBLIC comdlg32 ole32 shell32 version advapi32 uuid
     winhttp crypt32 bcrypt wintrust runtimeobject shlwapi xmllite nlohmann_json::nlohmann_json)
 
-add_executable(AiAccessAssistant WIN32 src/main.cpp src/windows.rc)
-target_link_libraries(AiAccessAssistant PRIVATE ai_core comctl32 dwmapi gdiplus)
+add_executable(AIgnition WIN32 src/main.cpp src/windows.rc)
+target_link_libraries(AIgnition PRIVATE ai_core comctl32 dwmapi gdiplus)
 set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
 
 if(MSVC)
     target_compile_options(ai_core PRIVATE /utf-8 /W4)
-    target_compile_options(AiAccessAssistant PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4>)
-    target_link_options(AiAccessAssistant PRIVATE /MANIFEST:NO)
+    target_compile_options(AIgnition PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4>)
+    target_link_options(AIgnition PRIVATE /MANIFEST:NO)
 elseif(MINGW)
     target_compile_options(ai_core PRIVATE -Wall -Wextra -Wpedantic)
-    target_compile_options(AiAccessAssistant PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
-    target_link_options(AiAccessAssistant PRIVATE -municode -static -static-libgcc -static-libstdc++)
+    target_compile_options(AIgnition PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
+    target_link_options(AIgnition PRIVATE -municode -static -static-libgcc -static-libstdc++)
     if(DEFINED gcc_endfile AND EXISTS "${CMAKE_CURRENT_BINARY_DIR}/windows-manifest.specs")
-        target_link_options(AiAccessAssistant PRIVATE "-specs=${CMAKE_CURRENT_BINARY_DIR}/windows-manifest.specs")
+        target_link_options(AIgnition PRIVATE "-specs=${CMAKE_CURRENT_BINARY_DIR}/windows-manifest.specs")
     endif()
 endif()
 

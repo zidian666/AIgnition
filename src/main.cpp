@@ -19,15 +19,18 @@
 namespace ai {
 namespace {
 
-constexpr wchar_t title[] = L"AI 接入助手";
-constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
-constexpr wchar_t modelWindowClass[] = L"AiAccessAssistant.ModelPicker";
+constexpr wchar_t className[] = L"AIgnition.MainWindow";
+constexpr wchar_t modelWindowClass[] = L"AIgnition.ModelPicker";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr wchar_t configuredUntestedCaption[] = L"已配置 · 待测试";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
 constexpr wchar_t installPathUnsupported[] = L"此harness不支持配置安装目录";
 constexpr DWORD windowStyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+constexpr COLORREF captionBackground = RGB(27, 27, 27);
+constexpr COLORREF captionBlue = RGB(37, 99, 235);
+constexpr COLORREF captionOrange = RGB(245, 158, 11);
+constexpr int captionButtonWidth = 46;
 constexpr COLORREF background = RGB(255, 255, 255);
 constexpr COLORREF textColor = RGB(23, 24, 26);
 constexpr COLORREF muted = RGB(96, 101, 108);
@@ -76,7 +79,7 @@ enum Control : int {
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
     ActivationLabel, ActivationCode, CopyActivation, ToggleMask, Acquire, CopyKey, Configure, ApiAddress, CopyApiAddress,
     LaunchLabel, ConfigurationStatus, Test, Launch, Notice, CancelDownload, OpenStoreLink, Refresh,
-    ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls, LocateTool
+    MinimizeWindow, CloseWindowButton, ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls, LocateTool
 };
 
 std::wstring preferenceKey(std::wstring_view prefix, Tool tool) {
@@ -183,6 +186,10 @@ private:
     void attachPathTooltip();
     void layout();
     void setFonts();
+    int captionHeight() const;
+    void updateCaptionFrame();
+    void drawCaption(HDC dc) const;
+    void drawCaptionButton(const DRAWITEMSTRUCT& item) const;
     void refresh();
     void redraw();
     void command(Control control, unsigned notification);
@@ -253,6 +260,7 @@ private:
     RECT activationFrame_{};
     RECT content_{};
     UINT dpi_ = 96;
+    bool customCaption_ = true;
     Installation installed_;
     Installation manager_;
     std::optional<GatewayConfig> config_;
@@ -361,7 +369,7 @@ bool Application::create() {
     AdjustWindowRectExForDpi(&dimensions, windowStyle, FALSE, 0, dpi_);
     const auto width = std::min(dimensions.right - dimensions.left, workArea.right - workArea.left);
     const auto height = std::min(dimensions.bottom - dimensions.top, workArea.bottom - workArea.top);
-    window_ = CreateWindowExW(0, className, title, windowStyle,
+    window_ = CreateWindowExW(0, className, productName, windowStyle,
                               workArea.left + (workArea.right - workArea.left - width) / 2,
                               workArea.top + (workArea.bottom - workArea.top - height) / 2,
                               width, height, nullptr, nullptr, instance_, this);
@@ -370,11 +378,9 @@ bool Application::create() {
         DeleteMenu(menu, SC_SIZE, MF_BYCOMMAND);
         DeleteMenu(menu, SC_MAXIMIZE, MF_BYCOMMAND);
     }
-    const COLORREF titleFill = RGB(246, 247, 249);
     const auto rounded = DWMWCP_ROUND;
-    DwmSetWindowAttribute(window_, DWMWA_CAPTION_COLOR, &titleFill, sizeof(titleFill));
-    DwmSetWindowAttribute(window_, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
     DwmSetWindowAttribute(window_, DWMWA_WINDOW_CORNER_PREFERENCE, &rounded, sizeof(rounded));
+    updateCaptionFrame();
     ShowWindow(window_, SW_SHOWNORMAL);
     UpdateWindow(window_);
     return true;
@@ -382,6 +388,27 @@ bool Application::create() {
 
 LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     switch (message) {
+    case WM_NCCALCSIZE: {
+        const auto result = DefWindowProcW(window_, message, w, l);
+        if (customCaption_) {
+            auto* client = w ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(l)->rgrc[0] : reinterpret_cast<RECT*>(l);
+            client->top -= captionHeight();
+        }
+        return result;
+    }
+    case WM_NCHITTEST: {
+        const auto hit = DefWindowProcW(window_, message, w, l);
+        if (customCaption_ && hit == HTCLIENT) {
+            POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ScreenToClient(window_, &point);
+            RECT client{};
+            GetClientRect(window_, &client);
+            if (point.y < captionHeight() && point.x < client.right - 2 * px(captionButtonWidth)) {
+                return point.x < px(28) ? HTSYSMENU : HTCAPTION;
+            }
+        }
+        return hit;
+    }
     case WM_CREATE:
         dpi_ = GetDpiForWindow(window_);
         storePending_[static_cast<unsigned>(Tool::Claude)] = readPreference(claudeSetupPending) == L"1";
@@ -393,6 +420,12 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         restoreActivationCode();
         return 0;
     case WM_COMMAND:
+        if (HIWORD(w) == BN_CLICKED && LOWORD(w) == MinimizeWindow) {
+            return SendMessageW(window_, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        }
+        if (HIWORD(w) == BN_CLICKED && LOWORD(w) == CloseWindowButton) {
+            return SendMessageW(window_, WM_SYSCOMMAND, SC_CLOSE, 0);
+        }
         if (LOWORD(w) == IDCANCEL && !l && modelChoice_ && !work_.valid()) {
             command(CancelModels, BN_CLICKED);
             return 0;
@@ -468,6 +501,9 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         InvalidateRect(window_, nullptr, TRUE);
         return 0;
     }
+    case WM_SETTINGCHANGE:
+        updateCaptionFrame();
+        break;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(w);
@@ -492,6 +528,10 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
         switch (item.CtlType) {
         case ODT_BUTTON:
+            if (item.CtlID == MinimizeWindow || item.CtlID == CloseWindowButton) {
+                drawCaptionButton(item);
+                return TRUE;
+            }
             drawButton(item);
             if (item.CtlID == Configure && modelChoice_) InvalidateRect(modelWindow_, nullptr, FALSE);
             return TRUE;
@@ -504,6 +544,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const HDC dc = BeginPaint(window_, &paint);
+        if (customCaption_) drawCaption(dc);
         const HPEN pen = CreatePen(PS_SOLID, px(1), divider);
         const auto oldPen = SelectObject(dc, pen);
         for (const auto y : {px(113), px(205), px(310)}) {
@@ -530,6 +571,85 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         break;
     }
     return DefWindowProcW(window_, message, w, l);
+}
+
+int Application::captionHeight() const {
+    return GetSystemMetricsForDpi(SM_CYCAPTION, dpi_);
+}
+
+void Application::updateCaptionFrame() {
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
+    const bool custom = !(contrast.dwFlags & HCF_HIGHCONTRASTON);
+    if (custom != customCaption_) {
+        customCaption_ = custom;
+        SetWindowPos(window_, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    show(MinimizeWindow, custom);
+    show(CloseWindowButton, custom);
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void Application::drawCaption(HDC dc) const {
+    RECT caption{};
+    GetClientRect(window_, &caption);
+    caption.bottom = captionHeight();
+    SetDCBrushColor(dc, captionBackground);
+    FillRect(dc, &caption, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (const auto icon = reinterpret_cast<HICON>(GetClassLongPtrW(window_, GCLP_HICONSM))) {
+        const int side = px(16);
+        DrawIconEx(dc, px(7), (caption.bottom - side) / 2, icon, side, side, 0, nullptr, DI_NORMAL);
+    }
+
+    const auto face = CreateFontW(-px(20), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                  DEFAULT_PITCH | FF_DONTCARE, L"Arial");
+    const auto oldFont = SelectObject(dc, face);
+    const auto oldMode = SetBkMode(dc, TRANSPARENT);
+    SIZE leading{}, stem{};
+    GetTextExtentPoint32W(dc, productName, 2, &leading);
+    GetTextExtentPoint32W(dc, L"I", 1, &stem);
+    const int x = px(31);
+    const int y = (caption.bottom - leading.cy) / 2;
+    const int split = x + leading.cx - stem.cx / 2;
+    const RECT blue{caption.left, caption.top, split, caption.bottom};
+    const RECT orange{split, caption.top, caption.right, caption.bottom};
+    const auto oldColor = SetTextColor(dc, captionBlue);
+    ExtTextOutW(dc, x, y, ETO_CLIPPED, &blue, productName, std::size(productName) - 1, nullptr);
+    SetTextColor(dc, captionOrange);
+    ExtTextOutW(dc, x, y, ETO_CLIPPED, &orange, productName, std::size(productName) - 1, nullptr);
+    SetTextColor(dc, oldColor);
+    SetBkMode(dc, oldMode);
+    SelectObject(dc, oldFont);
+    DeleteObject(face);
+}
+
+void Application::drawCaptionButton(const DRAWITEMSTRUCT& item) const {
+    const bool close = item.CtlID == CloseWindowButton;
+    const bool active = (item.itemState & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
+    const auto fill = !active ? captionBackground : close ? RGB(196, 43, 28) : RGB(65, 65, 65);
+    SetDCBrushColor(item.hDC, fill);
+    FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+    Gdiplus::Graphics graphics(item.hDC);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const float x = (item.rcItem.left + item.rcItem.right) / 2.f;
+    const float y = (item.rcItem.top + item.rcItem.bottom) / 2.f;
+    const float scale = static_cast<float>(dpi_) / 96;
+    graphics.TranslateTransform(x, y);
+    graphics.ScaleTransform(scale, scale);
+    Gdiplus::Pen pen(Gdiplus::Color(244, 244, 244), 1.15f);
+    if (close) {
+        graphics.DrawLine(&pen, -4.5f, -4.5f, 4.5f, 4.5f);
+        graphics.DrawLine(&pen, 4.5f, -4.5f, -4.5f, 4.5f);
+    } else {
+        graphics.DrawLine(&pen, -4.5f, 0.f, 4.5f, 0.f);
+    }
+    if (item.itemState & ODS_FOCUS) {
+        Gdiplus::Pen outline(Gdiplus::Color(244, 244, 244), 1.f);
+        graphics.DrawRectangle(&outline, -19.f, -8.f, 38.f, 16.f);
+    }
 }
 
 void Application::createControls() {
@@ -599,6 +719,8 @@ void Application::createControls() {
     create(CancelDownload, WC_LINK, L"<a>取消</a>", WS_TABSTOP);
     create(OpenStoreLink, WC_LINK, L"<a>打开商店</a>", WS_TABSTOP);
     button(Refresh, L"重新检测");
+    button(MinimizeWindow, L"最小化");
+    button(CloseWindowButton, L"关闭");
 
     modelWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, modelWindowClass, L"选择模型", WS_POPUP | WS_CLIPCHILDREN,
                                    0, 0, 0, 0, window_, nullptr, instance_, this);
@@ -671,7 +793,15 @@ void Application::layout() {
     GetClientRect(window_, &client);
     const int width = std::min(980, MulDiv(client.right, 96, dpi_));
     const int origin = (client.right - px(width)) / 2;
-    const int top = std::max(0L, (client.bottom - px(windowHeight)) / 2);
+    const int caption = customCaption_ ? captionHeight() : 0;
+    const int captionButton = px(captionButtonWidth);
+    const auto placeCaptionButton = [&](Control control, int rightOffset) {
+        SetWindowPos(get(control), nullptr, client.right - rightOffset, 0, captionButton, caption,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+    };
+    placeCaptionButton(MinimizeWindow, 2 * captionButton);
+    placeCaptionButton(CloseWindowButton, captionButton);
+    const int top = caption + std::max(0L, (client.bottom - caption - px(windowHeight)) / 2);
     content_ = {origin, top, origin + px(width), top + px(windowHeight)};
 
     constexpr int left = 32, field = 162, actionsInset = 17, gap = 12;
