@@ -50,7 +50,7 @@ constexpr int cancelModelWidth = 66;
 constexpr int modelWarningWidth = 168;
 constexpr int modelSummaryWidth = 107;
 
-enum class Job { Acquire, Install, Uninstall, Import, Test, Launch };
+enum class Job { Acquire, Install, OpenStore, Uninstall, Import, Test, Launch };
 
 struct UninstallResult {
     DWORD code;
@@ -75,7 +75,7 @@ enum Control : int {
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
     ActivationLabel, ActivationCode, CopyActivation, ToggleMask, Acquire, CopyKey, Configure, ApiAddress, CopyApiAddress,
-    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, CancelDownload, Refresh,
+    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, CancelDownload, OpenStoreLink, Refresh,
     ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls, LocateTool
 };
 
@@ -191,6 +191,7 @@ private:
     void selectPath(Tool tool);
     void launch(Tool tool, const Installation& installation, std::wstring guidance = {});
     void install(Tool tool);
+    void openStore();
     void uninstall(Tool tool);
     void finishClaudeSetup();
     void finishGatewayConfiguration();
@@ -218,7 +219,7 @@ private:
     void completeUninstall(Tool tool);
     void finishJob();
     void startJob(Job job, Tool tool, const std::wstring& status, std::function<WorkResult()> run);
-    void notice(const std::wstring& value);
+    void notice(const std::wstring& value, bool offerStore = false);
     void place(Control control, int x, int y, int width, int height);
     void set(Control control, const std::wstring& value) const;
     void show(Control control, bool visible) const;
@@ -277,6 +278,7 @@ private:
     std::chrono::steady_clock::time_point nextUninstallCheck_{};
     bool applied_ = false;
     bool visibleCode_ = false;
+    bool storeLinkOffered_ = false;
 };
 
 LRESULT CALLBACK Application::dispatch(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -395,9 +397,15 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         return 0;
     case WM_NOTIFY: {
         const auto* notification = reinterpret_cast<const NMHDR*>(l);
-        if (notification->idFrom == CancelDownload && (notification->code == NM_CLICK || notification->code == NM_RETURN)) {
-            cancelDownload();
-            return 0;
+        if (notification->code == NM_CLICK || notification->code == NM_RETURN) {
+            if (notification->idFrom == CancelDownload) {
+                cancelDownload();
+                return 0;
+            }
+            if (notification->idFrom == OpenStoreLink) {
+                command(OpenStoreLink, BN_CLICKED);
+                return 0;
+            }
         }
         if (notification->idFrom == ModelList && notification->code == LVN_ITEMCHANGED) {
             modelListChanged(*reinterpret_cast<const NMLISTVIEW*>(l));
@@ -589,6 +597,7 @@ void Application::createControls() {
     button(Launch, L"启动 Codex");
     create(Notice, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
     create(CancelDownload, WC_LINK, L"<a>取消</a>", WS_TABSTOP);
+    create(OpenStoreLink, WC_LINK, L"<a>打开商店</a>", WS_TABSTOP);
     button(Refresh, L"重新检测");
 
     modelWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, modelWindowClass, L"选择模型", WS_POPUP | WS_CLIPCHILDREN,
@@ -638,7 +647,7 @@ void Application::setFonts() {
         if (control == ToolLabel || control == ManagerLabel || control == ManagerName ||
             control == ActivationLabel || control == LaunchLabel || control == Launch) face = labelFont_;
         if (control == ToolPath || control == ManagerPath || control == ApiAddress || control == Notice ||
-            control == CancelDownload ||
+            control == CancelDownload || control == OpenStoreLink ||
             control == ToolPathAction ||
             control == ChooseManagerPath || control == ViewManagerPath || control == OpenManager ||
             control == UninstallTool || control == UninstallManager || control == ModelSummary || control == ModelWarning ||
@@ -673,8 +682,9 @@ void Application::layout() {
     int apiTextWidth = 0;
     int minimumStatusWidth = 142;
     const bool downloading = work_.valid() && job_ == Job::Install && installStage_.load() == InstallStage::Downloading;
+    const bool offerStore = storeLinkOffered_ && !work_.valid() && !installed_ && hasStoreInstaller(selected());
     int noticeWidth = edge - left;
-    int cancelWidth = 0;
+    int noticeLinkWidth = 0;
     if (const auto dc = GetDC(window_)) {
         const auto measure = [&](std::wstring_view text, HFONT font) {
             const auto oldFont = SelectObject(dc, font);
@@ -693,11 +703,11 @@ void Application::layout() {
         configureWidth = measure(configureCaption(selected()), bodyFont_) + 24;
         minimumStatusWidth = measure(configuredUntestedCaption, bodyFont_) + 23;
         if (config_) apiTextWidth = measure(apiAddressCaption(), secondaryFont_) + 4;
-        if (downloading) {
+        if (downloading || offerStore) {
             wchar_t status[128]{};
             GetWindowTextW(get(Notice), status, static_cast<int>(std::size(status)));
-            cancelWidth = measure(L"取消", secondaryFont_) + 4;
-            noticeWidth = std::min(noticeWidth - cancelWidth, measure(status, secondaryFont_) + 10);
+            noticeLinkWidth = measure(downloading ? L"取消" : L"打开商店", secondaryFont_) + 4;
+            noticeWidth = std::min(noticeWidth - noticeLinkWidth, measure(status, secondaryFont_) + 10);
         }
         ReleaseDC(window_, dc);
     }
@@ -766,8 +776,10 @@ void Application::layout() {
     place(Test, testLeft, launchY, checkWidth, 40);
     place(Launch, edge - launchWidth, launchY, launchWidth, 40);
     place(Notice, left, 377, noticeWidth, 29);
-    place(CancelDownload, left + noticeWidth, 377, cancelWidth, 29);
+    place(CancelDownload, left + noticeWidth, 377, noticeLinkWidth, 29);
+    place(OpenStoreLink, left + noticeWidth, 377, noticeLinkWidth, 29);
     show(CancelDownload, downloading);
+    show(OpenStoreLink, offerStore);
     positionModelPicker();
 }
 
@@ -1008,7 +1020,6 @@ void Application::redraw() {
     if (pathTooltip_) SendMessageW(pathTooltip_, TTM_ACTIVATE, !installed_ && !info.configurablePath, 0);
     show(InstallTool, !installed_);
     show(UninstallTool, static_cast<bool>(installed_));
-    set(InstallTool, tool == Tool::Codex && storePending_[index] ? L"打开商店" : L"安装");
 
     set(ManagerStatus, versionLabel(manager_));
     set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" :
@@ -1059,9 +1070,11 @@ void Application::redraw() {
     }
 }
 
-void Application::notice(const std::wstring& value) {
+void Application::notice(const std::wstring& value, bool offerStore) {
+    const bool linkChanged = storeLinkOffered_ != offerStore;
+    storeLinkOffered_ = offerStore;
     set(Notice, value);
-    if (job_ == Job::Install) layout();
+    if (job_ == Job::Install || offerStore || linkChanged) layout();
 }
 
 void Application::reportDownload(DownloadProgress progress) {
@@ -1206,7 +1219,6 @@ void Application::onTimer() {
                 case InstallStage::Installing: notice(L"正在安装…"); break;
                 case InstallStage::Running: notice(L"正在安装…请在安装向导中完成操作。"); break;
                 case InstallStage::Deploying: notice(L"Windows 正在部署安装包…"); break;
-                case InstallStage::OpeningStore: notice(L"正在打开 Microsoft Store…"); break;
                 }
             }
         }
@@ -1305,6 +1317,7 @@ void Application::completeUninstall(Tool tool) {
 }
 
 void Application::finishJob() {
+    const bool offerStore = job_ == Job::OpenStore || (job_ == Job::Install && hasStoreInstaller(jobTool_));
     try {
         const auto result = work_.get();
         switch (job_) {
@@ -1332,12 +1345,6 @@ void Application::finishJob() {
             break;
         }
         case Job::Install:
-            if (result.install && result.install->external) {
-                storePending_[static_cast<unsigned>(jobTool_)] = true;
-                if (jobTool_ == Tool::Claude) writePreference(claudeSetupPending, L"1");
-                notice(result.install->guidance);
-                break;
-            }
             if (result.install && result.install->installation && !result.install->installation.executable.empty()) {
                 if (jobTool_ == Tool::ClaudeCode) {
                     writePreference(preferenceKey(L"ManagedPortable.", jobTool_), result.install->installation.executable.wstring());
@@ -1357,8 +1364,13 @@ void Application::finishJob() {
                 notice(result.install->guidance);
             } else {
                 notice(jobTool_ == Tool::Switch ? L"尚未检测到 CC Switch。可重新检测，或通过管理工具的「查看路径」定位。" :
-                                                  L"尚未检测到应用。可重新检测，或右键工具下拉框手动定位。");
+                                                  L"尚未检测到应用。可重新检测，或右键工具下拉框手动定位。", offerStore);
             }
+            break;
+        case Job::OpenStore:
+            storePending_[static_cast<unsigned>(jobTool_)] = true;
+            if (jobTool_ == Tool::Claude) writePreference(claudeSetupPending, L"1");
+            notice(L"已请求打开 Microsoft Store，请在商店中完成安装。", true);
             break;
         case Job::Uninstall: {
             const auto name = std::wstring(toolInfo(jobTool_).name);
@@ -1417,10 +1429,14 @@ void Application::finishJob() {
             break;
         }
         }
-    } catch (const UserError& error) {
+    } catch (const DownloadCancelled& error) {
         notice(error.message());
+    } catch (const InstallCancelled& error) {
+        notice(error.message());
+    } catch (const UserError& error) {
+        notice(error.message(), offerStore);
     } catch (const std::exception&) {
-        notice(L"操作失败，请检查网络、文件权限或配置格式后重试。");
+        notice(L"操作失败，请检查网络、文件权限或配置格式后重试。", offerStore);
     }
     redraw();
 }
@@ -1444,14 +1460,6 @@ void Application::install(Tool tool) {
     if (tool != Tool::Switch && !installed_ && readPreference(preferenceKey(L"UninstallPending.", tool)) == L"1") {
         completeUninstall(tool);
     }
-    bool offlineCodex = false;
-    if (tool == Tool::Codex && !storePending_[static_cast<unsigned>(tool)]) {
-        const auto answer = MessageBoxW(window_, L"使用 ToolHub 下载 Codex 离线安装包？\n\n"
-            L"选择「是」将下载 MSIX 和许可证，并请求管理员权限为这台电脑的用户预配应用。\n"
-            L"选择「否」打开 Microsoft Store。", L"安装 Codex", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
-        if (answer != IDYES && answer != IDNO) return;
-        offlineCodex = answer == IDYES;
-    }
     fs::path path;
     if (toolInfo(tool).configurablePath) {
         path = destination(tool);
@@ -1459,24 +1467,32 @@ void Application::install(Tool tool) {
             path = path.parent_path() / L"CC Switch 4.0.60";
         }
     }
-    const bool openStore = tool == Tool::Codex && !offlineCodex;
-    shownInstallStage_ = openStore ? InstallStage::OpeningStore : InstallStage::Downloading;
+    shownInstallStage_ = InstallStage::Downloading;
     installStage_.store(shownInstallStage_);
     downloadStop_ = std::stop_source{};
     downloadProgress_ = {};
     downloadTransferred_ = 0;
     lastDownloadBytes_ = 0;
     lastDownloadSample_ = std::chrono::steady_clock::now();
-    startJob(Job::Install, tool, openStore ? L"正在打开 Microsoft Store…" : downloadCaption({}, 0),
-             [this, tool, path, offlineCodex, stop = downloadStop_.get_token()] {
+    startJob(Job::Install, tool, downloadCaption({}, 0),
+             [this, tool, path, stop = downloadStop_.get_token()] {
                  const DownloadOptions download{stop, [this](DownloadProgress progress) { reportDownload(progress); }};
-                 return WorkResult{{}, installDesktopTool(window_, tool, path, offlineCodex, download, [this](InstallStage stage) {
+                 return WorkResult{{}, installDesktopTool(window_, tool, path, download, [this](InstallStage stage) {
                      auto previous = installStage_.load();
                      do {
                          if (previous == InstallStage::Cancelling) throw DownloadCancelled();
                      } while (!installStage_.compare_exchange_weak(previous, stage));
                  })};
              });
+}
+
+void Application::openStore() {
+    const auto tool = selected();
+    if (work_.valid() || !storeLinkOffered_ || installed_ || !hasStoreInstaller(tool)) return;
+    startJob(Job::OpenStore, tool, L"正在打开 Microsoft Store…", [tool] {
+        openToolStore(tool);
+        return WorkResult{};
+    });
 }
 
 void Application::cancelDownload() {
@@ -1910,6 +1926,7 @@ void Application::command(Control control, unsigned notification) {
     case ChooseManagerPath: selectPath(Tool::Switch); break;
     case InstallTool: install(selected()); break;
     case InstallManager: install(Tool::Switch); break;
+    case OpenStoreLink: openStore(); break;
     case UninstallTool: uninstall(selected()); break;
     case UninstallManager: uninstall(Tool::Switch); break;
     case Acquire: acquire(); break;

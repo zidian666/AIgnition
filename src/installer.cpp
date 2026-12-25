@@ -128,7 +128,7 @@ DWORD runAndWait(const fs::path& file, const std::wstring& arguments, bool visib
     shell.lpDirectory = parent.c_str();
     shell.nShow = visible ? SW_SHOWNORMAL : SW_HIDE;
     if (!ShellExecuteExW(&shell) || !shell.hProcess) {
-        if (GetLastError() == ERROR_CANCELLED) throw UserError(L"已取消安装。");
+        if (GetLastError() == ERROR_CANCELLED) throw InstallCancelled();
         throw UserError(L"Windows 无法打开安装程序。");
     }
     const auto waited = WaitForSingleObject(shell.hProcess, INFINITE);
@@ -310,7 +310,7 @@ InstallResult installClaudeCode(const fs::path& destination, const DownloadOptio
     }
     auto installation = detectExecutable(Tool::ClaudeCode, executable);
     if (installation && installation.version.empty()) installation.version = version;
-    return {false, std::move(installation), {}};
+    return {std::move(installation), {}};
 }
 
 void unpackSwitch(const fs::path& archive, const fs::path& destination, const std::function<void(InstallStage)>& report) {
@@ -363,17 +363,6 @@ DWORD requestStore(Tool tool) {
     return code;
 }
 
-InstallResult openCodexStore() {
-    const auto code = requestStore(Tool::Codex);
-    if (code == ERROR_NETWORK_UNREACHABLE) {
-        throw DownloadError(L"普通网络不能下载。Microsoft Store 的 ChatGPT 页面无法直连。");
-    }
-    if (code != ERROR_SUCCESS) {
-        throw UserError(L"无法打开 ChatGPT 的 Microsoft Store 页面。");
-    }
-    return {true, {}, L"已请求打开 Microsoft Store，请在商店中完成安装。"};
-}
-
 std::wstring claudeDeploymentError(DWORD code) {
     wchar_t error[11]{};
     std::swprintf(error, std::size(error), L"0x%08lX", static_cast<unsigned long>(code));
@@ -386,23 +375,34 @@ InstallResult installCodexOffline(HWND owner, const DownloadOptions& download, c
     const auto license = work.path / L"ChatGPT-License.xml";
     if (!downloadToolHub(L"codex-desktop", L"arch=all&format=xml", license, MiB, download, [](InstallStage) {}) ||
         !downloadToolHub(L"codex-desktop", L"arch=x64&format=msix", package, 1500 * MiB, download, report)) {
-        report(InstallStage::OpeningStore);
-        return openCodexStore();
+        throw DownloadError(L"普通网络不能下载 Codex 安装包或许可证。");
     }
     verifyMsixIdentity(Tool::Codex, package);
     report(InstallStage::Deploying);
     const auto args = L"/Online /Add-ProvisionedAppxPackage /PackagePath:\"" + package.wstring() +
         L"\" /LicensePath:\"" + license.wstring() + L"\" /Region:all /NoRestart";
     const auto code = runAndWait(systemTool(L"dism.exe"), args, false, owner);
+    if (code == ERROR_CANCELLED || code == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
+        throw InstallCancelled();
+    }
     if (code != ERROR_SUCCESS && code != ERROR_SUCCESS_REBOOT_REQUIRED) {
         throw UserError(L"Codex 离线安装失败（DISM 错误 " + std::to_wstring(code) + L"）。");
     }
     auto installation = detectInstallation(Tool::Codex, {});
-    return {false, std::move(installation), code == ERROR_SUCCESS_REBOOT_REQUIRED ?
+    return {std::move(installation), code == ERROR_SUCCESS_REBOOT_REQUIRED ?
         L"Codex 已预配，请重启 Windows 完成安装。" : L"Codex 已预配，请注销并重新登录 Windows 完成安装。"};
 }
 
 } // namespace
+
+void openToolStore(Tool tool) {
+    if (!hasStoreInstaller(tool)) throw UserError(L"当前工具没有 Microsoft Store 安装入口。");
+    const auto code = requestStore(tool);
+    if (code == ERROR_NETWORK_UNREACHABLE) {
+        throw DownloadError(L"普通网络不能下载。Microsoft Store 页面无法直连。");
+    }
+    if (code != ERROR_SUCCESS) throw UserError(L"无法打开 Microsoft Store 页面。");
+}
 
 std::optional<int> runStoreLauncher(std::wstring_view commandLine) {
     if (commandLine == codexStoreCommand) {
@@ -417,11 +417,11 @@ std::optional<int> runStoreLauncher(std::wstring_view commandLine) {
     return std::nullopt;
 }
 
-InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex,
+InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination,
                                  const DownloadOptions& download,
                                  const std::function<void(InstallStage)>& report) {
     if (tool == Tool::Codex) {
-        return offlineCodex ? installCodexOffline(owner, download, report) : openCodexStore();
+        return installCodexOffline(owner, download, report);
     }
 
     if (toolInfo(tool).configurablePath) requireEmptyDirectory(destination, tool);
@@ -436,7 +436,7 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
         unpackSwitch(zip, destination, report);
         auto installation = detectExecutable(tool, destination / L"cc-switch.exe");
         if (installation && installation.version.empty()) installation.version = L"4.0.60";
-        return {false, std::move(installation), {}};
+        return {std::move(installation), {}};
     }
 
     const auto installer = work.path / L"Setup.exe";
@@ -444,34 +444,17 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
     switch (tool) {
     case Tool::Claude: {
         const auto package = work.path / L"Claude.msix";
-        DWORD deploymentError = 0;
-        if (downloadToolHub(L"claude-desktop", L"arch=x64&format=msix", package, 650 * MiB, download, report)) {
-            verifyMsixIdentity(tool, package);
-            report(InstallStage::Deploying);
-            deploymentError = installStorePackage(package);
-            if (deploymentError == ERROR_CANCELLED ||
-                deploymentError == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
-                throw UserError(L"已取消安装。");
-            }
-            if (deploymentError == ERROR_SUCCESS) return {false, detectInstallation(tool, {}), {}};
-            report(InstallStage::Downloading);
+        if (!downloadToolHub(L"claude-desktop", L"arch=x64&format=msix", package, 650 * MiB, download, report)) {
+            throw DownloadError(L"普通网络不能下载 Claude Desktop 安装包。");
         }
-        try {
-            downloadFile(L"https://claude.ai/api/desktop/win32/x64/setup/latest/redirect", installer, 400 * MiB, download);
-        } catch (const DownloadError&) {
-            if (directEndpointReachable(claudeStorePage, download.stop)) {
-                report(InstallStage::OpeningStore);
-                if (requestStore(Tool::Claude) == ERROR_SUCCESS) {
-                    const auto reason = deploymentError ? claudeDeploymentError(deploymentError) : L"ToolHub 安装包下载失败";
-                    return {true, {}, reason + L"，官方 EXE 下载失败。已请求打开 Microsoft Store。"};
-                }
-            }
-            if (deploymentError) throw UserError(claudeDeploymentError(deploymentError) + L"，官方 EXE 下载失败。");
-            throw;
+        verifyMsixIdentity(tool, package);
+        report(InstallStage::Deploying);
+        const auto code = installStorePackage(package);
+        if (code == ERROR_CANCELLED || code == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
+            throw InstallCancelled();
         }
-        report(InstallStage::Checking);
-        if (!signedBy(installer, L"Anthropic, PBC")) throw UserError(L"无法验证 Claude 安装程序的发布者。");
-        break;
+        if (code != ERROR_SUCCESS) throw UserError(claudeDeploymentError(code) + L"。");
+        return {detectInstallation(tool, {}), {}};
     }
     case Tool::DeepSeek:
         if (!downloadToolHub(L"deepseek-harness", L"arch=x64&format=exe", installer, 900 * MiB, download, report)) {
@@ -504,7 +487,7 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
     if (exitCode != 0 && !installation) {
         throw UserError(L"安装程序已取消或失败（退出码 " + std::to_wstring(exitCode) + L"）。");
     }
-    return {false, std::move(installation), {}};
+    return {std::move(installation), {}};
 }
 
 LaunchResult launchImport(const Installation& manager, Tool tool, const std::wstring& link) {
