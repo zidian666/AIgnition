@@ -73,7 +73,7 @@ enum Control : int {
     ToolLabel = 100, ToolSelector, ToolStatus, ToolPath, ToolPathAction, InstallTool, UninstallTool,
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
-    ActivationLabel, ActivationCode, ToggleMask, Acquire, CopyApi, Configure, ApiAddress,
+    ActivationLabel, ActivationCode, CopyActivation, ToggleMask, Acquire, CopyKey, Configure, ApiAddress, CopyApiAddress,
     LaunchLabel, ConfigurationStatus, Test, Launch, Notice, CancelDownload, Refresh,
     ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls, LocateTool
 };
@@ -86,6 +86,10 @@ std::wstring versionLabel(const Installation& installation) {
     if (!installation) return L"未检测到";
     if (installation.version.empty()) return L"已安装";
     return (installation.version.starts_with(L'v') ? L"已安装 · " : L"已安装 · v") + installation.version;
+}
+
+std::wstring configureCaption(Tool tool) {
+    return L"配置到" + std::wstring(toolInfo(tool).name);
 }
 
 std::wstring downloadCaption(const DownloadProgress& progress, double bytesPerSecond) {
@@ -193,7 +197,7 @@ private:
     void reportDownload(DownloadProgress progress);
     void updateDownloadNotice();
     void cancelDownload();
-    void copyApi();
+    void copyCredential(Control control);
     void configure();
     void confirmModels();
     void closeModelPicker();
@@ -223,6 +227,8 @@ private:
     fs::path preferred(Tool tool) const;
     fs::path destination(Tool tool) const;
     std::wstring activationCode() const;
+    bool activationAcquired() const;
+    std::wstring apiAddressCaption() const;
     HFONT font(int size, int weight) const;
     static LRESULT CALLBACK selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR context);
     void drawSelector(HDC dc) const;
@@ -250,6 +256,7 @@ private:
     std::optional<ModelChoice> modelChoice_;
     std::array<bool, harnessCount> pending_{};
     std::array<bool, harnessCount> verified_{};
+    std::array<bool, harnessCount> acquiredForCode_{};
     std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
     std::stop_source downloadStop_;
     std::mutex downloadMutex_;
@@ -421,7 +428,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     case WM_SIZE:
         if (w == SIZE_MINIMIZED) {
             closeModelPicker();
-            set(Configure, L"配置");
+            set(Configure, configureCaption(selected()));
         } else if (get(Launch)) {
             layout();
             InvalidateRect(window_, nullptr, TRUE);
@@ -565,11 +572,13 @@ void Application::createControls() {
     create(ActivationCode, L"EDIT", L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
     SendMessageW(get(ActivationCode), EM_SETLIMITTEXT, 2048, 0);
     SendMessageW(get(ActivationCode), EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入激活码"));
+    button(CopyActivation, L"复制激活码");
     button(ToggleMask, L"显示激活码");
     button(Acquire, L"获取 API 配置");
-    button(CopyApi, L"复制API/KEY");
-    button(Configure, L"配置");
+    button(CopyKey, L"复制KEY");
+    button(Configure, configureCaption(Tool::Codex).c_str());
     path(ApiAddress);
+    button(CopyApiAddress, L"复制 API 地址");
 
     label(LaunchLabel, L"启动");
     status(ConfigurationStatus, L"待配置");
@@ -657,6 +666,8 @@ void Application::layout() {
     const int edge = width - 18;
     int launchWidth = 164;
     int widestLaunch = launchWidth;
+    int configureWidth = 0;
+    int apiTextWidth = 0;
     const bool downloading = work_.valid() && job_ == Job::Install && installStage_.load() == InstallStage::Downloading;
     int noticeWidth = edge - left;
     int cancelWidth = 0;
@@ -675,6 +686,8 @@ void Application::layout() {
             widestLaunch = std::max(widestLaunch, buttonWidth);
             if (tool == selected()) launchWidth = buttonWidth;
         }
+        configureWidth = measure(configureCaption(selected()), bodyFont_) + 24;
+        if (config_) apiTextWidth = measure(apiAddressCaption(), secondaryFont_) + 4;
         if (downloading) {
             wchar_t status[128]{};
             GetWindowTextW(get(Notice), status, static_cast<int>(std::size(status)));
@@ -726,12 +739,15 @@ void Application::layout() {
 
     place(ActivationLabel, left, 226, 120, 36);
     activationFrame_ = {origin + px(field), top + px(226), origin + px(fieldEnd), top + px(262)};
-    place(ActivationCode, field + 14, 234, fieldWidth - 55, 23);
+    place(ActivationCode, field + 14, 234, fieldWidth - 88, 23);
+    place(CopyActivation, fieldEnd - 70, 229, 33, 30);
     place(ToggleMask, fieldEnd - 37, 229, 33, 30);
     place(Acquire, right, 226, halfWidth, 36);
-    place(CopyApi, secondAction, 226, edge - secondAction, 36);
-    place(Configure, right, 269, halfWidth, 32);
-    place(ApiAddress, field, 269, fieldWidth, 32);
+    place(CopyKey, secondAction, 226, edge - secondAction, 36);
+    place(Configure, right, 269, std::clamp(configureWidth, halfWidth, actionsWidth), 32);
+    const auto addressWidth = std::min(apiTextWidth, fieldWidth - 32);
+    place(ApiAddress, field, 269, addressWidth, 32);
+    place(CopyApiAddress, field + addressWidth, 270, 32, 30);
 
     constexpr int launchY = 332;
     place(LaunchLabel, left, launchY, 120, 40);
@@ -849,8 +865,8 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     const bool removesProgram = id == UninstallTool || id == UninstallManager;
     const bool secondary = removesProgram || id == ToolPathAction || id == ChooseManagerPath ||
         id == ViewManagerPath || id == OpenManager || id == CancelModels;
-    const bool acquired = id == Acquire && config_ && !config_->expired() &&
-        GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
+    const bool acquired = id == Acquire && !work_.valid() && activationAcquired();
+    const bool icon = id == ToggleMask || id == CopyActivation || id == CopyApiAddress;
     const bool primary = id == Launch && !disabled;
     auto fill = background;
     if (disabled) fill = RGB(248, 249, 251);
@@ -870,9 +886,9 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
         color = pressed ? RGB(0, 74, 157) : accent;
     }
     FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    if (id != ToggleMask) roundedBox(item.hDC, item.rcItem, px(buttonCornerRadius), fill, outline);
+    if (!icon) roundedBox(item.hDC, item.rcItem, px(buttonCornerRadius), fill, outline);
 
-    if (id == ToggleMask) {
+    if (icon) {
         const auto x = static_cast<float>((item.rcItem.left + item.rcItem.right) / 2);
         const auto y = static_cast<float>((item.rcItem.top + item.rcItem.bottom) / 2);
         const auto scale = static_cast<float>(dpi_) / 96;
@@ -880,17 +896,24 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.TranslateTransform(x, y);
         graphics.ScaleTransform(scale, scale);
-        Gdiplus::Pen pen(paintColor(disabled ? gray : RGB(72, 76, 81)), 1.45f);
-        Gdiplus::GraphicsPath eye;
-        eye.AddBezier(-9.f, 0.f, -4.f, -8.f, 4.f, -8.f, 9.f, 0.f);
-        eye.AddBezier(9.f, 0.f, 4.f, 8.f, -4.f, 8.f, -9.f, 0.f);
-        eye.CloseFigure();
-        graphics.DrawPath(&pen, &eye);
-        graphics.DrawEllipse(&pen, -2.6f, -2.6f, 5.2f, 5.2f);
-        if (visibleCode_) {
-            Gdiplus::Pen gap(paintColor(background), 3.5f);
-            graphics.DrawLine(&gap, -8.f, -7.f, 8.f, 7.f);
-            graphics.DrawLine(&pen, -8.f, -7.f, 8.f, 7.f);
+        Gdiplus::Pen pen(paintColor(disabled ? gray : pressed ? accent : RGB(72, 76, 81)), 1.45f);
+        if (id == ToggleMask) {
+            Gdiplus::GraphicsPath eye;
+            eye.AddBezier(-9.f, 0.f, -4.f, -8.f, 4.f, -8.f, 9.f, 0.f);
+            eye.AddBezier(9.f, 0.f, 4.f, 8.f, -4.f, 8.f, -9.f, 0.f);
+            eye.CloseFigure();
+            graphics.DrawPath(&pen, &eye);
+            graphics.DrawEllipse(&pen, -2.6f, -2.6f, 5.2f, 5.2f);
+            if (visibleCode_) {
+                Gdiplus::Pen gap(paintColor(background), 3.5f);
+                graphics.DrawLine(&gap, -8.f, -7.f, 8.f, 7.f);
+                graphics.DrawLine(&pen, -8.f, -7.f, 8.f, 7.f);
+            }
+        } else {
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            const Gdiplus::PointF back[]{{-3.f, -3.f}, {-3.f, -7.f}, {7.f, -7.f}, {7.f, 3.f}, {3.f, 3.f}};
+            graphics.DrawLines(&pen, back, static_cast<int>(std::size(back)));
+            graphics.DrawRectangle(&pen, -7.f, -3.f, 10.f, 10.f);
         }
     } else {
         wchar_t caption[160]{};
@@ -996,9 +1019,12 @@ void Application::redraw() {
     }
 
     set(Launch, L"启动 " + std::wstring(info.name));
-    set(ApiAddress, config_ ? L"API 地址  " + wide(config_->apiAddress()) : L"");
+    set(ApiAddress, apiAddressCaption());
+    show(CopyApiAddress, config_.has_value());
     const bool hasCode = GetWindowTextLengthW(get(ActivationCode)) > 0;
-    set(Acquire, busy && job_ == Job::Acquire ? L"获取中…" : canUse ? (hasCode ? L"重新获取" : L"已获取") : L"获取 API 配置");
+    const bool acquired = activationAcquired();
+    set(Acquire, busy && job_ == Job::Acquire ? L"获取中…" : acquired ? L"已获取" :
+                 canUse ? L"重新获取" : L"获取 API 配置");
     set(ConfigurationStatus, config_ && config_->expired() ? L"Key 已到期" :
         canUse && config_->availableModels.empty() ? L"缺少可用模型" :
         applied_ && verified_[index] ? L"连接正常" :
@@ -1007,10 +1033,12 @@ void Application::redraw() {
                               ViewManagerPath, InstallManager, OpenManager, UninstallManager, ActivationCode, ToggleMask,
                               Refresh}) enable(control, !busy);
     enable(Launch, !busy && static_cast<bool>(installed_));
-    enable(Acquire, !busy && hasCode);
-    enable(CopyApi, !busy && canUse);
+    enable(Acquire, !busy && hasCode && !acquired);
+    enable(CopyActivation, !busy && hasCode);
+    enable(CopyApiAddress, !busy && config_.has_value());
+    enable(CopyKey, !busy && canUse);
     enable(Configure, !busy && canUse && !config_->availableModels.empty());
-    set(Configure, modelChoice_ ? L"收起" : L"配置");
+    set(Configure, modelChoice_ ? L"收起" : configureCaption(tool));
     enable(ModelList, !busy && modelChoice_.has_value());
     enable(CancelModels, !busy && modelChoice_.has_value());
     if (modelChoice_) updateModelSummary();
@@ -1114,6 +1142,15 @@ std::wstring Application::activationCode() const {
     return result;
 }
 
+bool Application::activationAcquired() const {
+    return config_ && !config_->expired() &&
+        (GetWindowTextLengthW(get(ActivationCode)) == 0 || acquiredForCode_[static_cast<unsigned>(selected())]);
+}
+
+std::wstring Application::apiAddressCaption() const {
+    return config_ ? L"API 地址  " + wide(config_->apiAddress()) : L"";
+}
+
 void Application::synchronizeConfig() {
     const auto index = static_cast<unsigned>(selected());
     applied_ = config_ && !config_->model.empty() && configurationMatches(selected(), *config_);
@@ -1194,7 +1231,7 @@ void Application::onTimer() {
             notice(L"无法完成配置。请检查配置文件权限或格式后重新点击「配置」。");
         }
     }
-    if (config_ && config_->expired() && (IsWindowEnabled(get(CopyApi)) || IsWindowEnabled(get(Test)))) redraw();
+    if (config_ && config_->expired() && (IsWindowEnabled(get(CopyKey)) || IsWindowEnabled(get(Test)))) redraw();
 }
 
 void Application::checkUninstalls() {
@@ -1235,6 +1272,7 @@ void Application::completeUninstall(Tool tool) {
         if (!anotherCopy) {
             pending_[index] = false;
             verified_[index] = false;
+            acquiredForCode_[index] = false;
             storePending_[index] = false;
             if (tool == selected()) closeModelPicker();
             try {
@@ -1265,7 +1303,7 @@ void Application::finishJob() {
             config_ = result.configuration;
             verified_[static_cast<unsigned>(jobTool_)] = false;
             pending_[static_cast<unsigned>(jobTool_)] = false;
-            set(ActivationCode, L"");
+            acquiredForCode_[static_cast<unsigned>(jobTool_)] = true;
             if (visibleCode_) {
                 visibleCode_ = false;
                 set(ToggleMask, L"显示激活码");
@@ -1273,7 +1311,7 @@ void Application::finishJob() {
                 InvalidateRect(get(ToggleMask), nullptr, FALSE);
             }
             synchronizeConfig();
-            notice(config_->model.empty() ? L"已获取 API/KEY。网关未返回当前工具可用的模型，可先复制凭证。" :
+            notice(config_->model.empty() ? L"已获取 API 配置。网关未返回当前工具可用的模型，可先复制凭证。" :
                                              L"已获取 API 配置，Key 已加密保存。");
             break;
         case Job::Install:
@@ -1499,14 +1537,26 @@ void Application::acquire() {
     });
 }
 
-void Application::copyApi() {
-    if (!config_ || config_->expired()) {
+void Application::copyCredential(Control control) {
+    std::wstring value;
+    std::wstring_view name;
+    if (control == CopyActivation) {
+        value = activationCode();
+        name = L"激活码";
+    } else if (control == CopyApiAddress && config_) {
+        value = wide(config_->apiAddress());
+        name = L"API 地址";
+    } else if (control == CopyKey && config_ && !config_->expired()) {
+        value = wide(config_->key);
+        name = L"API Key";
+    } else {
         redraw();
         notice(L"请先获取有效的 API 配置。");
         return;
     }
-    notice(copyText(window_, gatewayClipboardText(*config_)) ? L"已复制 API 地址和 Key。" :
-                                                              L"无法写入剪贴板，请稍后重试。");
+    if (value.empty()) return;
+    notice(copyText(window_, value) ? L"已复制" + std::wstring(name) + L"。" :
+                                      L"无法写入剪贴板，请稍后重试。");
 }
 
 void Application::finishGatewayConfiguration() {
@@ -1805,6 +1855,7 @@ void Application::command(Control control, unsigned notification) {
         return;
     }
     if (control == ActivationCode && notification == EN_CHANGE) {
+        acquiredForCode_.fill(false);
         redraw();
         return;
     }
@@ -1828,7 +1879,11 @@ void Application::command(Control control, unsigned notification) {
     case UninstallTool: uninstall(selected()); break;
     case UninstallManager: uninstall(Tool::Switch); break;
     case Acquire: acquire(); break;
-    case CopyApi: copyApi(); break;
+    case CopyActivation:
+    case CopyApiAddress:
+    case CopyKey:
+        copyCredential(control);
+        break;
     case Configure: configure(); break;
     case ConfirmModels: confirmModels(); break;
     case CancelModels:

@@ -44,8 +44,8 @@ void testGatewayContract() {
     const auto codex = parseGatewayConfig(Tool::Codex, payload("openai_responses", "https://example.invalid/", "gpt-test"));
     require(codex.baseUrl == "https://example.invalid/v1", "Responses base was not normalized");
     require(inferenceUrl(codex) == "https://example.invalid/v1/responses", "Responses path differs");
-    require(gatewayClipboardText(codex) == L"API 地址: https://example.invalid/v1\r\nAPI Key: test-key+test&value=?",
-            "Clipboard text did not preserve the gateway address and Key");
+    require(codex.apiAddress() == "https://example.invalid/v1" && codex.key == mockKey,
+            "Gateway configuration did not preserve the address and Key");
 
     const auto claude = parseGatewayConfig(Tool::Claude,
         payload("anthropic", "https://example.invalid/anthropic/v1/messages", "claude-sonnet-test"));
@@ -382,8 +382,7 @@ void testToolHubContract(const fs::path& folder) {
             "ToolHub response should provide credentials without assuming a model");
     require(claude.baseUrl == "https://gateway.invalid" && claude.apiAddress() == "https://gateway.invalid/v1",
             "Claude should normalize its request base while preserving the issued API address");
-    require(gatewayClipboardText(claude) == L"API 地址: https://gateway.invalid/v1\r\nAPI Key: example-key",
-            "Clipboard should use the issued ToolHub address");
+    require(claude.key == "example-key", "ToolHub configuration did not preserve the issued Key");
     saveConfiguration(Tool::Claude, claude, folder);
     const auto stored = loadConfiguration(Tool::Claude, folder);
     require(stored && stored->model.empty() && stored->issuedApi == claude.issuedApi && stored->key == claude.key,
