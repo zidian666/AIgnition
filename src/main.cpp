@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cwchar>
 #include <future>
+#include <mutex>
 #include <utility>
 
 namespace ai {
@@ -85,6 +86,20 @@ std::wstring versionLabel(const Installation& installation) {
     if (!installation) return L"未检测到";
     if (installation.version.empty()) return L"已安装";
     return (installation.version.starts_with(L'v') ? L"已安装 · " : L"已安装 · v") + installation.version;
+}
+
+std::wstring downloadCaption(const DownloadProgress& progress, double bytesPerSecond) {
+    constexpr double bytesPerMb = 1'000'000.0;
+    const auto received = static_cast<double>(progress.received) / bytesPerMb;
+    const auto rate = bytesPerSecond / bytesPerMb;
+    wchar_t text[128]{};
+    if (progress.total) {
+        std::swprintf(text, std::size(text), L"正在下载安装包…  已下载 %.2f / %.2f MB · %.2f MB/s",
+                      received, static_cast<double>(*progress.total) / bytesPerMb, rate);
+    } else {
+        std::swprintf(text, std::size(text), L"正在下载安装包…  已下载 %.2f MB · 总大小未知 · %.2f MB/s", received, rate);
+    }
+    return text;
 }
 
 bool sameInstallation(const Installation& left, const Installation& right) {
@@ -175,6 +190,8 @@ private:
     void finishClaudeSetup();
     void finishGatewayConfiguration();
     void acquire();
+    void reportDownload(DownloadProgress progress);
+    void updateDownloadNotice();
     void cancelDownload();
     void copyApi();
     void configure();
@@ -235,6 +252,11 @@ private:
     std::array<bool, harnessCount> verified_{};
     std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
     std::stop_source downloadStop_;
+    std::mutex downloadMutex_;
+    DownloadProgress downloadProgress_;
+    std::uint64_t downloadTransferred_ = 0;
+    std::uint64_t lastDownloadBytes_ = 0;
+    std::chrono::steady_clock::time_point lastDownloadSample_{};
     std::future<WorkResult> work_;
     InstallStage shownInstallStage_ = InstallStage::Downloading;
     std::wstring launchGuidance_;
@@ -1004,6 +1026,34 @@ void Application::notice(const std::wstring& value) {
     if (job_ == Job::Install) layout();
 }
 
+void Application::reportDownload(DownloadProgress progress) {
+    const std::lock_guard lock(downloadMutex_);
+    if (progress.received > downloadProgress_.received) {
+        downloadTransferred_ += progress.received - downloadProgress_.received;
+    }
+    downloadProgress_ = progress;
+}
+
+void Application::updateDownloadNotice() {
+    DownloadProgress progress;
+    std::uint64_t transferred = 0;
+    {
+        const std::lock_guard lock(downloadMutex_);
+        progress = downloadProgress_;
+        transferred = downloadTransferred_;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto seconds = std::chrono::duration<double>(now - lastDownloadSample_).count();
+    const auto bytes = transferred - lastDownloadBytes_;
+    lastDownloadSample_ = now;
+    lastDownloadBytes_ = transferred;
+
+    const auto status = downloadCaption(progress, seconds > 0 ? static_cast<double>(bytes) / seconds : 0);
+    wchar_t previous[128]{};
+    GetWindowTextW(get(Notice), previous, static_cast<int>(std::size(previous)));
+    if (status != previous) notice(status);
+}
+
 void Application::launch(Tool tool, const Installation& installation, std::wstring guidance) {
     fs::path project;
     if (tool == Tool::ClaudeCode) {
@@ -1096,10 +1146,11 @@ void Application::onTimer() {
             finishJob();
         } else if (job_ == Job::Install) {
             const auto stage = installStage_.load();
+            if (stage == InstallStage::Downloading) updateDownloadNotice();
             if (stage != shownInstallStage_) {
                 shownInstallStage_ = stage;
                 switch (stage) {
-                case InstallStage::Downloading: notice(L"正在下载官方安装包…"); break;
+                case InstallStage::Downloading: break;
                 case InstallStage::Cancelling: notice(L"正在取消下载…"); break;
                 case InstallStage::Checking: notice(L"正在校验官方安装包…"); break;
                 case InstallStage::Unpacking:
@@ -1356,9 +1407,14 @@ void Application::install(Tool tool) {
     shownInstallStage_ = openStore ? InstallStage::OpeningStore : InstallStage::Downloading;
     installStage_.store(shownInstallStage_);
     downloadStop_ = std::stop_source{};
-    startJob(Job::Install, tool, openStore ? L"正在打开 Microsoft Store…" : L"正在下载安装包…",
+    downloadProgress_ = {};
+    downloadTransferred_ = 0;
+    lastDownloadBytes_ = 0;
+    lastDownloadSample_ = std::chrono::steady_clock::now();
+    startJob(Job::Install, tool, openStore ? L"正在打开 Microsoft Store…" : downloadCaption({}, 0),
              [this, tool, path, offlineCodex, stop = downloadStop_.get_token()] {
-                 return WorkResult{{}, installDesktopTool(window_, tool, path, offlineCodex, stop, [this](InstallStage stage) {
+                 const DownloadOptions download{stop, [this](DownloadProgress progress) { reportDownload(progress); }};
+                 return WorkResult{{}, installDesktopTool(window_, tool, path, offlineCodex, download, [this](InstallStage stage) {
                      auto previous = installStage_.load();
                      do {
                          if (previous == InstallStage::Cancelling) throw DownloadCancelled();

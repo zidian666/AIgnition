@@ -3,6 +3,7 @@
 #include "platform.hpp"
 
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
 
@@ -36,10 +37,20 @@ struct DownloadInfo {
     std::wstring version;
 };
 
+struct DownloadProgress {
+    std::uint64_t received = 0;
+    std::optional<std::uint64_t> total;
+};
+
+struct DownloadOptions {
+    std::stop_token stop;
+    std::function<void(DownloadProgress)> report;
+};
+
 bool validHttpsUrl(std::wstring_view url, bool allowQuery = false);
 Response httpsRequest(std::wstring_view method, std::wstring_view url,
                       std::wstring_view headers, std::string_view body, std::size_t limit, bool direct = false);
-void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit, std::stop_token stop,
+void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit, const DownloadOptions& download,
                   DownloadInfo* info = nullptr);
 bool directEndpointReachable(std::wstring_view url, std::stop_token stop = {});
 std::string readFile(const fs::path& path, std::size_t limit);

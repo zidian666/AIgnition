@@ -5,6 +5,7 @@
 
 #include <array>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cwchar>
 #include <fstream>
@@ -31,9 +32,17 @@ struct Url {
     INTERNET_PORT port;
 };
 
-struct PackageHeaders {
+struct ContentRange {
+    unsigned long long first = 0;
+    unsigned long long last = 0;
+    unsigned long long size = 0;
+};
+
+struct DownloadHeaders {
     DownloadInfo package;
-    std::wstring contentRange;
+    DWORD status = 0;
+    std::optional<std::uint64_t> length;
+    std::optional<ContentRange> range;
 };
 
 class NetworkError : public UserError {
@@ -140,9 +149,33 @@ std::wstring packageHeader(HINTERNET request, const wchar_t* name) {
     return value;
 }
 
+std::optional<std::uint64_t> parseContentLength(std::wstring_view value) {
+    const auto text = utf8(value);
+    std::uint64_t size = 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, size);
+    return result.ec == std::errc{} && result.ptr == end ? std::optional(size) : std::nullopt;
+}
+
+std::optional<ContentRange> parseContentRange(const std::wstring& text) {
+    ContentRange range;
+    wchar_t trailing{};
+    if (std::swscanf(text.c_str(), L"bytes %llu-%llu/%llu%lc", &range.first, &range.last, &range.size, &trailing) != 3 ||
+        range.first > range.last || range.last >= range.size) return std::nullopt;
+    return range;
+}
+
+std::optional<std::uint64_t> packageSize(const DownloadHeaders& headers, std::uint64_t start, std::uint64_t end,
+                                         std::uint64_t limit) {
+    if (headers.status == 206 && headers.range && headers.range->first == start &&
+        headers.range->last <= end && headers.range->size <= limit) return headers.range->size;
+    if (headers.status == 200 && start == 0 && headers.length && *headers.length <= limit) return headers.length;
+    return std::nullopt;
+}
+
 DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring_view headers,
                std::string_view body, bool download, std::uint64_t limit, const auto& receive, bool direct = false,
-               PackageHeaders* info = nullptr, std::stop_token stop = {}) {
+               DownloadHeaders* info = nullptr, std::stop_token stop = {}, const std::function<void()>& headersReady = {}) {
     if (stop.stop_requested()) throw DownloadCancelled();
     const auto url = parseUrl(address, download);
     if (!url) throw UserError(L"服务地址必须是有效的 HTTPS 地址。");
@@ -185,8 +218,11 @@ DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring
     if (info) {
         info->package.sha256 = utf8(packageHeader(request, L"X-Package-SHA256"));
         info->package.version = packageHeader(request, L"X-Package-Version");
-        info->contentRange = packageHeader(request, L"Content-Range");
+        info->status = status;
+        info->length = parseContentLength(packageHeader(request, L"Content-Length"));
+        info->range = parseContentRange(packageHeader(request, L"Content-Range"));
     }
+    if (headersReady) headersReady();
 
     const auto deadline = Clock::now() + (download ? std::chrono::minutes(15) : std::chrono::seconds(25));
     std::uint64_t total = 0;
@@ -205,7 +241,7 @@ DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring
 }
 
 std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std::uint64_t limit, DownloadInfo& package,
-                              std::stop_token stop) {
+                              const DownloadOptions& download) {
     constexpr std::uint64_t block = 16 * 1024 * 1024;
     const auto deadline = Clock::now() + std::chrono::minutes(20);
     std::uint64_t total = 0, size = 0;
@@ -213,7 +249,10 @@ std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std:
         const auto start = total;
         const auto end = std::min(start + block, size == 0 ? limit : size) - 1;
         const auto range = L"Range: bytes=" + std::to_wstring(start) + L"-" + std::to_wstring(end) + L"\r\n";
-        PackageHeaders headers;
+        DownloadHeaders headers;
+        const auto reportProgress = [&] {
+            if (download.report) download.report({total, packageSize(headers, start, end, limit)});
+        };
         DWORD status = 0;
         for (unsigned attempt = 0;; ++attempt) {
             try {
@@ -222,14 +261,16 @@ std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std:
                     if (!output) throw UserError(L"写入安装包失败，请检查磁盘空间。");
                     total += chunk.size();
                     if (Clock::now() > deadline) throw DownloadError(L"普通网络不能下载。接收响应超时。");
+                    reportProgress();
                     return true;
-                }, false, &headers, stop);
+                }, false, &headers, download.stop, reportProgress);
                 break;
             } catch (const NetworkError&) {
                 if (attempt == 1 || Clock::now() >= deadline) throw;
                 total = start;
                 output.seekp(static_cast<std::streamoff>(start));
                 if (!output) throw UserError(L"无法重新写入安装包文件。");
+                if (download.report) download.report({start, size ? std::optional(size) : std::nullopt});
             }
         }
         if (status == 200 && start == 0 && total > 0) {
@@ -237,16 +278,14 @@ std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std:
             return total;
         }
         if (status != 206) throw DownloadError(L"普通网络不能下载（HTTP " + std::to_wstring(status) + L"）。");
-        unsigned long long first = 0, last = 0, fullSize = 0;
-        wchar_t trailing{};
-        if (std::swscanf(headers.contentRange.c_str(), L"bytes %llu-%llu/%llu%lc", &first, &last, &fullSize, &trailing) != 3 ||
-            first != start || last < first || last > end || fullSize <= last || fullSize > limit || total != last + 1 ||
-            (size != 0 && (fullSize != size || headers.package.sha256 != package.sha256 ||
+        const auto fullSize = packageSize(headers, start, end, limit);
+        if (!fullSize || total != headers.range->last + 1 ||
+            (size != 0 && (*fullSize != size || headers.package.sha256 != package.sha256 ||
                            headers.package.version != package.version))) {
             throw DownloadError(L"普通网络不能下载。ToolHub 的安装包在下载过程中变化或分段响应不完整。");
         }
         if (!size) {
-            size = fullSize;
+            size = *fullSize;
             package = std::move(headers.package);
         }
     } while (total < size);
@@ -267,23 +306,31 @@ Response httpsRequest(std::wstring_view method, std::wstring_view url, std::wstr
     return result;
 }
 
-void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit, std::stop_token stop,
+void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit, const DownloadOptions& download,
                   DownloadInfo* info) {
-    if (stop.stop_requested()) throw DownloadCancelled();
+    if (download.stop.stop_requested()) throw DownloadCancelled();
+    if (download.report) download.report({});
     std::ofstream output(file, std::ios::binary | std::ios::trunc);
     if (!output) throw UserError(L"无法创建安装包下载文件。");
     DWORD status = 0;
-    std::optional<std::uint64_t> packageSize;
+    std::optional<std::uint64_t> completedSize;
     try {
         if (info) {
-            packageSize = transferPackage(url, output, limit, *info, stop);
+            completedSize = transferPackage(url, output, limit, *info, download);
             status = 200;
         } else {
+            std::uint64_t received = 0;
+            DownloadHeaders headers;
+            const auto reportProgress = [&] {
+                if (download.report) download.report({received, packageSize(headers, 0, limit, limit)});
+            };
             status = transfer(L"GET", url, {}, {}, true, limit, [&](std::string_view chunk) {
                 output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
                 if (!output) throw UserError(L"写入安装包失败，请检查磁盘空间。");
+                received += chunk.size();
+                reportProgress();
                 return true;
-            }, false, nullptr, stop);
+            }, false, &headers, download.stop, reportProgress);
         }
     } catch (const NetworkError& error) {
         throw DownloadError(L"普通网络不能下载。 " + error.message());
@@ -291,7 +338,7 @@ void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t lim
     output.close();
     if (!output) throw UserError(L"保存安装包失败。");
     if (status != 200) throw DownloadError(L"普通网络不能下载（HTTP " + std::to_wstring(status) + L"）。");
-    if (packageSize && fs::file_size(file) != *packageSize) fs::resize_file(file, *packageSize);
+    if (completedSize && fs::file_size(file) != *completedSize) fs::resize_file(file, *completedSize);
 }
 
 bool directEndpointReachable(std::wstring_view url, std::stop_token stop) {
