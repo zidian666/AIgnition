@@ -4,6 +4,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <objbase.h>
+#include <windowsx.h>
 #include <gdiplus.h>
 
 #include <algorithm>
@@ -23,7 +24,7 @@ constexpr wchar_t modelWindowClass[] = L"AiAccessAssistant.ModelPicker";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
-constexpr std::wstring_view installPathUnsupported = L"不支持配置安装路径";
+constexpr wchar_t installPathUnsupported[] = L"此harness不支持配置安装目录";
 constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr COLORREF background = RGB(255, 255, 255);
 constexpr COLORREF textColor = RGB(23, 24, 26);
@@ -68,12 +69,12 @@ struct WorkResult {
 };
 
 enum Control : int {
-    ToolLabel = 100, ToolSelector, ToolStatus, ToolPath, ChooseToolPath, ViewToolPath, InstallTool, UninstallTool,
+    ToolLabel = 100, ToolSelector, ToolStatus, ToolPath, ToolPathAction, InstallTool, UninstallTool,
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
     ActivationLabel, ActivationCode, ToggleMask, Acquire, CopyApi, Configure, ApiAddress,
-    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore, ToolPathNote,
-    ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls
+    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore,
+    ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls, LocateTool
 };
 
 std::wstring preferenceKey(std::wstring_view prefix, Tool tool) {
@@ -159,6 +160,7 @@ private:
     static LRESULT CALLBACK modelDispatch(HWND window, UINT message, WPARAM w, LPARAM l);
     LRESULT message(UINT message, WPARAM w, LPARAM l);
     void createControls();
+    void attachPathTooltip();
     void layout();
     void setFonts();
     void refresh();
@@ -216,6 +218,7 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
     HWND modelWindow_ = nullptr;
+    HWND pathTooltip_ = nullptr;
     std::array<HWND, EndControls - ToolLabel> controls_{};
     HFONT bodyFont_ = nullptr;
     HFONT labelFont_ = nullptr;
@@ -364,6 +367,23 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         }
         break;
     }
+    case WM_CONTEXTMENU: {
+        if (reinterpret_cast<HWND>(w) != get(ToolSelector) || work_.valid()) break;
+        POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (l == -1) {
+            RECT selector{};
+            GetWindowRect(get(ToolSelector), &selector);
+            point = {selector.left, selector.bottom};
+        }
+        if (const auto menu = CreatePopupMenu()) {
+            AppendMenuW(menu, MF_STRING, LocateTool, L"手动定位已安装程序");
+            const auto selectedAction = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                                         point.x, point.y, window_, nullptr);
+            DestroyMenu(menu);
+            if (selectedAction == LocateTool) command(LocateTool, BN_CLICKED);
+        }
+        return 0;
+    }
     case WM_TIMER:
         onTimer();
         return 0;
@@ -407,7 +427,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         const auto dc = reinterpret_cast<HDC>(w);
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(l));
         auto color = textColor;
-        if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
+        if (control == ToolPath || control == ManagerPath || control == ApiAddress || control == Notice ||
             control == ModelSummary) color = muted;
         if (control == ModelWarning) color = RGB(151, 86, 0);
         SetTextColor(dc, color);
@@ -497,9 +517,8 @@ void Application::createControls() {
     SendMessageW(get(ToolSelector), CB_SETCURSEL, 0, 0);
     status(ToolStatus);
     path(ToolPath);
-    create(ToolPathNote, L"STATIC", installPathUnsupported.data(), SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX);
-    button(ChooseToolPath, L"更改目录");
-    button(ViewToolPath, L"查看路径");
+    button(ToolPathAction, L"更改路径");
+    attachPathTooltip();
     button(InstallTool, L"安装");
     button(UninstallTool, L"卸载");
 
@@ -547,6 +566,21 @@ void Application::createControls() {
     }
 }
 
+void Application::attachPathTooltip() {
+    pathTooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                                   0, 0, 0, 0, window_, nullptr, instance_, nullptr);
+    if (!pathTooltip_) return;
+    // The parent owns the hit rectangle so it still tracks a disabled button.
+    TOOLINFOW tip{};
+    tip.cbSize = sizeof(tip);
+    tip.uFlags = TTF_SUBCLASS;
+    tip.hwnd = window_;
+    tip.uId = ToolPathAction;
+    tip.lpszText = const_cast<wchar_t*>(installPathUnsupported);
+    SendMessageW(pathTooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+    SendMessageW(pathTooltip_, TTM_ACTIVATE, FALSE, 0);
+}
+
 HFONT Application::font(int size, int weight) const {
     return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -563,8 +597,8 @@ void Application::setFonts() {
         auto face = bodyFont_;
         if (control == ToolLabel || control == ManagerLabel || control == ManagerName ||
             control == ActivationLabel || control == LaunchLabel || control == Launch) face = labelFont_;
-        if (control == ToolPath || control == ToolPathNote || control == ManagerPath || control == ApiAddress || control == Notice ||
-            control == Restore || control == ChooseToolPath || control == ViewToolPath ||
+        if (control == ToolPath || control == ManagerPath || control == ApiAddress || control == Notice ||
+            control == Restore || control == ToolPathAction ||
             control == ChooseManagerPath || control == ViewManagerPath || control == OpenManager ||
             control == UninstallTool || control == UninstallManager || control == ModelSummary || control == ModelWarning ||
             control == ModelList || control == ConfirmModels || control == CancelModels) face = secondaryFont_;
@@ -594,7 +628,6 @@ void Application::layout() {
     const int edge = width - 18;
     int launchWidth = 164;
     int widestLaunch = launchWidth;
-    int noteWidth = 144;
     if (const auto dc = GetDC(window_)) {
         const auto measure = [&](std::wstring_view text, HFONT font) {
             const auto oldFont = SelectObject(dc, font);
@@ -603,7 +636,6 @@ void Application::layout() {
             SelectObject(dc, oldFont);
             return MulDiv(size.cx, 96, dpi_);
         };
-        noteWidth = measure(installPathUnsupported, secondaryFont_) + 2;
         for (unsigned index = 0; index < harnessCount; ++index) {
             const auto tool = static_cast<Tool>(index);
             const auto caption = L"启动 " + std::wstring(toolInfo(tool).name);
@@ -625,15 +657,21 @@ void Application::layout() {
     const int middleAction = right + smallAction + gap;
     const int lastAction = edge - smallAction;
     constexpr int toolActionsY = 74, managerActionsY = 164, actionHeight = 30;
-    const bool configurable = toolInfo(selected()).configurablePath;
 
     place(ToolLabel, left, 34, 120, 36);
     place(ToolSelector, field, 34, fieldWidth, 42 + 30 * harnessCount);
     place(ToolStatus, right, 34, actionsWidth, 36);
-    place(ToolPath, field, 76, configurable ? fieldWidth : fieldWidth - noteWidth - gap, 22);
-    place(ToolPathNote, fieldEnd - noteWidth, 76, noteWidth, 22);
-    place(ViewToolPath, right, toolActionsY, smallAction, actionHeight);
-    place(ChooseToolPath, middleAction, toolActionsY, smallAction, actionHeight);
+    place(ToolPath, field, 76, fieldWidth, 22);
+    place(ToolPathAction, right, toolActionsY, smallAction, actionHeight);
+    if (pathTooltip_) {
+        TOOLINFOW tip{};
+        tip.cbSize = sizeof(tip);
+        tip.hwnd = window_;
+        tip.uId = ToolPathAction;
+        GetWindowRect(get(ToolPathAction), &tip.rect);
+        MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&tip.rect), 2);
+        SendMessageW(pathTooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tip));
+    }
     place(UninstallTool, middleAction, toolActionsY, smallAction, actionHeight);
     place(InstallTool, lastAction, toolActionsY, smallAction, actionHeight);
 
@@ -673,6 +711,7 @@ void Application::layout() {
 LRESULT CALLBACK Application::selectorProcedure(HWND window, UINT message, WPARAM w, LPARAM l,
                                                 UINT_PTR, DWORD_PTR context) {
     const auto* app = reinterpret_cast<Application*>(context);
+    if (message == WM_CONTEXTMENU) return SendMessageW(app->window_, message, reinterpret_cast<WPARAM>(window), l);
     if (message == WM_PAINT) {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(window, &paint);
@@ -770,7 +809,7 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
     const bool removesProgram = id == UninstallTool || id == UninstallManager;
-    const bool secondary = removesProgram || id == ChooseToolPath || id == ViewToolPath || id == ChooseManagerPath ||
+    const bool secondary = removesProgram || id == ToolPathAction || id == ChooseManagerPath ||
         id == ViewManagerPath || id == OpenManager || id == Restore || id == CancelModels;
     const bool acquired = id == Acquire && config_ && !config_->expired() &&
         GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
@@ -893,8 +932,9 @@ void Application::redraw() {
     else if (info.configurablePath) toolPath = destination(tool).wstring();
     set(ToolPath, toolPath);
     show(ToolPath, !toolPath.empty());
-    show(ToolPathNote, !info.configurablePath);
-    show(ChooseToolPath, !installed_ && info.configurablePath);
+    set(ToolPathAction, installed_ ? L"查看路径" : L"更改路径");
+    enable(ToolPathAction, !busy && (installed_ ? !installed_.path.empty() : info.configurablePath));
+    if (pathTooltip_) SendMessageW(pathTooltip_, TTM_ACTIVATE, !installed_ && !info.configurablePath, 0);
     show(InstallTool, !installed_);
     show(UninstallTool, static_cast<bool>(installed_));
     set(InstallTool, storePending_[index] ? L"打开商店" : L"安装");
@@ -925,7 +965,7 @@ void Application::redraw() {
         canUse && config_->availableModels.empty() ? L"缺少可用模型" :
         applied_ && verified_[index] ? L"连接正常" :
         applied_ ? L"已配置 · 待测试" : pending_[index] ? L"待确认" : L"待配置");
-    for (const auto control : {ToolSelector, ChooseToolPath, ViewToolPath, InstallTool, UninstallTool, ChooseManagerPath,
+    for (const auto control : {ToolSelector, InstallTool, UninstallTool, ChooseManagerPath,
                               ViewManagerPath, InstallManager, OpenManager, UninstallManager, ActivationCode, ToggleMask,
                               Refresh}) enable(control, !busy);
     enable(Launch, !busy && static_cast<bool>(installed_));
@@ -1162,7 +1202,8 @@ void Application::finishJob() {
             } else if (result.install && !result.install->guidance.empty()) {
                 notice(result.install->guidance);
             } else {
-                notice(L"尚未检测到应用。可以点击「重新检测」，或在「查看路径」中选择已安装程序。");
+                notice(jobTool_ == Tool::Switch ? L"尚未检测到 CC Switch。可重新检测，或通过管理工具的「查看路径」定位。" :
+                                                  L"尚未检测到应用。可重新检测，或右键工具下拉框手动定位。");
             }
             break;
         case Job::Uninstall: {
@@ -1589,7 +1630,7 @@ void Application::confirmModels() {
     } else if (applied_) {
         notice(L"当前配置已应用。");
     } else if (!supportsImport(manager_, tool)) {
-        notice(L"请安装支持当前工具的 CC Switch，或在「查看路径」中选择已安装程序。");
+        notice(L"请安装支持当前工具的 CC Switch，或通过管理工具的「查看路径」定位。");
     } else {
         const auto index = static_cast<unsigned>(tool);
         if (pending_[index] && !modelChoice_->retryImport) {
@@ -1666,9 +1707,15 @@ void Application::command(Control control, unsigned notification) {
         switch (control) {
     case Launch: launch(selected(), installed_); break;
     case OpenManager: launch(Tool::Switch, manager_); break;
-    case ViewToolPath: viewPath(selected()); break;
+    case ToolPathAction:
+        if (installed_) {
+            if (!installed_.path.empty()) viewPath(selected());
+        } else if (toolInfo(selected()).configurablePath) {
+            selectPath(selected());
+        }
+        break;
+    case LocateTool: locate(selected()); break;
     case ViewManagerPath: viewPath(Tool::Switch); break;
-    case ChooseToolPath: selectPath(selected()); break;
     case ChooseManagerPath: selectPath(Tool::Switch); break;
     case InstallTool: install(selected()); break;
     case InstallManager: install(Tool::Switch); break;
@@ -1723,7 +1770,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CoUninitialize();
         return 1;
     }
-    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
+    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&common);
     ai::Application app(instance);
     if (!app.create()) {
