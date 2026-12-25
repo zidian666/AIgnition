@@ -12,9 +12,9 @@ bool finalizeClaudeDesktopGateway(const fs::path& localAppData, const GatewayCon
 bool finalizeClaudeCodeGateway(const fs::path& settings, const fs::path& global, const GatewayConfig& config);
 bool finalizeGatewayConfiguration(Tool tool, const GatewayConfig& config);
 void removeUninstalledConfiguration(Tool tool, const fs::path& storage);
-fs::path codeBuddyModels();
-bool hasCodeBuddyBackup(const fs::path& storage);
-void applyCodeBuddy(const GatewayConfig& config, const fs::path& models, const fs::path& storage);
-void restoreCodeBuddy(const fs::path& models, const fs::path& storage);
+fs::path localModelsFile(Tool tool);
+bool hasLocalModelsBackup(Tool tool, const fs::path& storage);
+void applyLocalModels(Tool tool, const GatewayConfig& config, const fs::path& models, const fs::path& storage);
+void restoreLocalModels(Tool tool, const fs::path& models, const fs::path& storage);
 
 } // namespace ai

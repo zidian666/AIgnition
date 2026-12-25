@@ -28,6 +28,7 @@ constexpr std::array<ToolInfo, harnessCount + 1> tools{{
     {L"DeepSeek Harness", "dsh", L"DeepSeek Harness", {L"DeepSeek Harness.exe", {}, {}}, true, 2500 * MiB},
     {L"CodeBuddy IDE", "codebuddy-ide", L"CodeBuddy IDE",
      {L"WorkBuddy Code CN.exe", L"CodeBuddy.exe", L"CodeBuddy CN.exe", L"WorkBuddy Code.exe"}, true, 1800 * MiB},
+    {L"WorkBuddy", "workbuddy", L"WorkBuddy", {L"WorkBuddy.exe", L"WorkBuddy-app.exe", {}}, true, 2500 * MiB},
     {L"CC Switch", "cc-switch", L"CC Switch", {L"cc-switch.exe", {}, {}}, true, 300 * MiB},
 }};
 
@@ -127,6 +128,11 @@ bool matchesProduct(Tool tool, std::wstring_view name) {
     case Tool::ClaudeCode: return equal(name, L"Claude Code") || equal(name, L"Anthropic.ClaudeCode");
     case Tool::DeepSeek: return equal(name, L"DeepSeek Harness");
     case Tool::CodeBuddy: return prefix(L"CodeBuddy") || prefix(L"WorkBuddy Code");
+    case Tool::WorkBuddy: {
+        constexpr std::wstring_view versionPrefix = L"WorkBuddy ";
+        return equal(name, L"WorkBuddy") || (name.size() > versionPrefix.size() && prefix(versionPrefix) &&
+            name[versionPrefix.size()] >= L'0' && name[versionPrefix.size()] <= L'9');
+    }
     case Tool::Switch: return equal(name, L"CC Switch");
     }
     return false;
@@ -322,7 +328,12 @@ Installation detectExecutable(Tool tool, const fs::path& file) {
         if (!expected.empty() && equal(name, expected)) {
             if ((tool == Tool::ClaudeCode && !isConsoleExecutable(file)) ||
                 (tool == Tool::Claude && isConsoleExecutable(file))) return {};
-            return {file.parent_path(), file, {}, fileVersion(file)};
+            auto directory = file.parent_path();
+            if (tool == Tool::WorkBuddy && equal(name, L"WorkBuddy-app.exe") &&
+                equal(directory.parent_path().filename().native(), L"versions")) {
+                directory = directory.parent_path().parent_path();
+            }
+            return {std::move(directory), file, {}, fileVersion(file)};
         }
     }
     return {};
@@ -379,6 +390,12 @@ Installation detectInstallation(Tool tool, const fs::path& preferred) {
         if (auto result = inFolder(tool, local / L"Programs" / L"CodeBuddy")) return result;
     }
     if (auto result = inFolder(tool, local / L"Programs" / toolInfo(tool).folder)) return result;
+    if (tool == Tool::WorkBuddy) {
+        const auto programFiles = knownFolder(FOLDERID_ProgramFiles);
+        if (!programFiles.empty()) {
+            if (auto result = inFolder(tool, programFiles / toolInfo(tool).folder)) return result;
+        }
+    }
     if (toolInfo(tool).configurablePath) {
         return inFolder(tool, defaultInstallPath(tool));
     }
@@ -392,7 +409,7 @@ std::array<const wchar_t*, 2> storePackageFamilies(Tool tool) {
 }
 
 bool supportsImport(const Installation& installation, Tool tool) {
-    if (!installation || tool == Tool::CodeBuddy || tool == Tool::Switch) return false;
+    if (!installation || usesLocalModelFile(tool) || tool == Tool::Switch) return false;
     const auto handler = protocolHandler();
     const bool registered = !handler.empty() && equal(handler.lexically_normal().wstring(),
                                                        installation.executable.lexically_normal().wstring());

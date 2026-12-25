@@ -369,6 +369,19 @@ std::wstring claudeDeploymentError(DWORD code) {
     return L"Claude Desktop MSIX 部署失败（" + std::wstring(error) + L"）";
 }
 
+std::wstring workBuddyInstallArguments(const fs::path& installer, const fs::path& destination) {
+    std::ifstream input(installer, std::ios::binary);
+    if (!input) throw UserError(L"无法读取 WorkBuddy 安装包。");
+    std::string prefix(MiB, '\0');
+    input.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
+    if (input.bad()) throw UserError(L"无法读取 WorkBuddy 安装包。");
+    prefix.resize(static_cast<std::size_t>(input.gcount()));
+    // WorkBuddy ships both NSIS packages and older Inno Setup packages.
+    constexpr std::string_view nsisHeader = "\xEF\xBE\xAD\xDE" "NullsoftInst";
+    if (prefix.find(nsisHeader) != prefix.npos) return L"/D=" + destination.wstring();
+    return L"/DIR=\"" + destination.wstring() + L"\"";
+}
+
 InstallResult installCodexOffline(HWND owner, const DownloadOptions& download, const std::function<void(InstallStage)>& report) {
     const TempDirectory work(appDataDirectory() / L"Downloads");
     const auto package = work.path / L"ChatGPT.msix";
@@ -478,6 +491,15 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
         parameters = L"/DIR=\"" + destination.wstring() + L"\"";
         break;
     }
+    case Tool::WorkBuddy:
+        if (!downloadToolHub(L"workbuddy", L"arch=x64&format=exe", installer, 900 * MiB, download, report)) {
+            throw DownloadError(L"普通网络不能下载 WorkBuddy 安装包，请稍后重试。");
+        }
+        if (!signedBy(installer, L"Tencent Technology (Shenzhen) Company Limited")) {
+            throw UserError(L"无法验证 WorkBuddy 安装程序的发布者。");
+        }
+        parameters = workBuddyInstallArguments(installer, destination);
+        break;
     default:
         throw UserError(L"未找到当前应用的安装方式。");
     }

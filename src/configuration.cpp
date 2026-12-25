@@ -52,19 +52,21 @@ std::string urlencode(std::string_view text) {
     return result;
 }
 
-fs::path backupPath(const fs::path& storage) { return storage / L"codebuddy-models.backup"; }
+fs::path backupPath(Tool tool, const fs::path& storage) {
+    return storage / (tool == Tool::WorkBuddy ? L"workbuddy-models.backup" : L"codebuddy-models.backup");
+}
 
-Json loadBackup(const fs::path& storage) {
-    auto parsed = Json::parse(unprotect(readFile(backupPath(storage), configLimit)), nullptr, false);
-    if (!parsed.is_object()) throw UserError(L"CodeBuddy 的恢复记录不可用。");
+Json loadBackup(const fs::path& backup) {
+    auto parsed = Json::parse(unprotect(readFile(backup, configLimit)), nullptr, false);
+    if (!parsed.is_object()) throw UserError(L"模型配置的恢复记录不可用。");
     if (!parsed.contains("changes")) {
         parsed = Json{{"had_models", parsed.value("had_models", true)}, {"changes", Json::array({parsed})}};
     }
-    if (!parsed.at("changes").is_array()) throw UserError(L"CodeBuddy 的恢复记录不可用。");
+    if (!parsed.at("changes").is_array()) throw UserError(L"模型配置的恢复记录不可用。");
     for (const auto& change : parsed.at("changes")) {
         if (!change.is_object() || !change.contains("after") || !change.at("after").is_object() ||
             !change.contains("before") || !change.contains("id") || !change.at("id").is_string()) {
-            throw UserError(L"CodeBuddy 的恢复记录不可用。");
+            throw UserError(L"模型配置的恢复记录不可用。");
         }
     }
     return parsed;
@@ -84,19 +86,19 @@ auto findModel(const Json& models, const std::string& id) {
     });
 }
 
-void writeRecord(const fs::path& storage, const Json& record) {
-    writeFileAtomic(backupPath(storage), protect(record.dump()));
+void writeRecord(const fs::path& backup, const Json& record) {
+    writeFileAtomic(backup, protect(record.dump()));
 }
 
 void restoreRecord(Json& config, const Json& record) {
     auto& models = config.at("models");
-    if (!models.is_array()) throw UserError(L"现有 CodeBuddy 模型列表格式有误。");
+    if (!models.is_array()) throw UserError(L"现有模型列表格式有误。");
     const auto visible = config.find("availableModels");
     for (const auto& change : record.at("changes")) {
         const auto id = change.at("id").get<std::string>();
         const auto current = findModel(models, id);
         if (current == models.end() || *current != change.at("after")) {
-            throw UserError(L"该模型已在 CodeBuddy 中改动，请在 IDE 中检查现有配置。");
+            throw UserError(L"该模型已被改动，请在对应工具中检查现有配置。");
         }
         if (change.at("before").is_null()) models.erase(current);
         else *current = change.at("before");
@@ -556,7 +558,7 @@ void removeDeepSeekGateway(const fs::path& home, const GatewayConfig& config) {
 } // namespace
 
 std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfterImport) {
-    if (tool == Tool::CodeBuddy || tool == Tool::Switch) throw UserError(L"当前应用使用独立配置方式。");
+    if (usesLocalModelFile(tool) || tool == Tool::Switch) throw UserError(L"当前应用使用独立配置方式。");
     if (tool == Tool::Claude && !isClaudeDesktopModel(config.model)) {
         throw UserError(L"Claude Desktop 直连需要网关提供受支持的 Claude 模型 ID。");
     }
@@ -595,8 +597,9 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
             const auto home = homeWithOverride(L"DSH_HOME", L".dsh");
             return deepSeekGateway(home, deepSeekPatch(home), config, GatewayAction::Inspect);
         }
-        case Tool::CodeBuddy: {
-            const auto path = codeBuddyModels();
+        case Tool::CodeBuddy:
+        case Tool::WorkBuddy: {
+            const auto path = localModelsFile(tool);
             if (!fs::exists(path)) return false;
             const auto json = readJson(path);
             const auto models = json.find("models");
@@ -643,8 +646,8 @@ void removeUninstalledConfiguration(Tool tool, const fs::path& storage) {
     if (tool == Tool::Switch) return;
     std::exception_ptr liveConfigError;
     try {
-        if (tool == Tool::CodeBuddy) {
-            if (hasCodeBuddyBackup(storage)) restoreCodeBuddy(codeBuddyModels(), storage);
+        if (usesLocalModelFile(tool)) {
+            if (hasLocalModelsBackup(tool, storage)) restoreLocalModels(tool, localModelsFile(tool), storage);
         } else if (const auto config = loadConfiguration(tool, storage)) {
             switch (tool) {
             case Tool::Codex:
@@ -707,26 +710,41 @@ void prepareClaudeDeployment(const fs::path& local) {
     }
 }
 
-fs::path codeBuddyModels() { return userHome() / L".codebuddy" / L"models.json"; }
-
-bool hasCodeBuddyBackup(const fs::path& storage) {
-    std::error_code ignored;
-    return fs::is_regular_file(backupPath(storage), ignored);
+fs::path localModelsFile(Tool tool) {
+    if (tool == Tool::WorkBuddy) {
+        auto directory = homeWithOverride(L"WORKBUDDY_CONFIG_DIR", L".workbuddy");
+        if (directory.filename().empty()) directory = directory.parent_path();
+        if (CompareStringOrdinal(directory.filename().c_str(), -1, L".workbuddy-ai", -1, TRUE) == CSTR_EQUAL) {
+            directory = userHome() / L".workbuddy";
+        }
+        return directory / L"models.json";
+    }
+    return userHome() / L".codebuddy" / L"models.json";
 }
 
-void applyCodeBuddy(const GatewayConfig& config, const fs::path& models, const fs::path& storage) {
-    auto data = fs::exists(models) ? readJson(models) : Json::object();
-    const auto previous = hasCodeBuddyBackup(storage) ? loadBackup(storage) : Json{};
+bool hasLocalModelsBackup(Tool tool, const fs::path& storage) {
+    std::error_code ignored;
+    return fs::is_regular_file(backupPath(tool, storage), ignored);
+}
+
+void applyLocalModels(Tool tool, const GatewayConfig& config, const fs::path& models, const fs::path& storage) {
+    const bool workBuddy = tool == Tool::WorkBuddy;
+    const auto beforeEdit = fs::exists(models) ? std::optional(readFile(models, configLimit)) : std::nullopt;
+    auto data = beforeEdit && (!workBuddy || !trim(*beforeEdit).empty()) ? parseObject(*beforeEdit) : Json::object();
+    const auto backup = backupPath(tool, storage);
+    const auto previous = hasLocalModelsBackup(tool, storage) ? loadBackup(backup) : Json{};
     if (!previous.is_null()) restoreRecord(data, previous);
 
     const bool hadList = data.contains("models");
     auto& list = data["models"];
     if (list.is_null()) list = Json::array();
-    if (!list.is_array()) throw UserError(L"现有 CodeBuddy 模型列表格式有误。");
+    if (!list.is_array()) throw UserError(L"现有模型列表格式有误。");
     const auto selection = config.selectedModels();
     if (selection.empty()) throw UserError(L"请至少选择一个模型。");
     const auto visible = data.find("availableModels");
-    if (visible != data.end() && !visible->is_array()) throw UserError(L"现有 CodeBuddy 模型筛选格式有误。");
+    if (visible != data.end() && !visible->is_array()) throw UserError(L"现有模型筛选格式有误。");
+    const bool hasAllowList = visible != data.end() && (!workBuddy || !visible->empty());
+    const auto url = inferenceUrl(config);
     auto changes = Json::array();
     for (const auto& model : selection) {
         const auto position = findModel(list, model);
@@ -734,42 +752,59 @@ void applyCodeBuddy(const GatewayConfig& config, const fs::path& models, const f
             const auto id = entry.find("id");
             return id != entry.end() && *id == model;
         }) != list.end()) {
-            throw UserError(L"CodeBuddy 已有多个同名模型，请先在 IDE 配置中处理。");
+            throw UserError(L"当前工具已有多个同名模型，请先检查现有配置。");
+        }
+        if (workBuddy && position != list.end()) {
+            if (position->value("url", std::string{}) != url || position->value("apiKey", std::string{}) != config.key) {
+                throw UserError(L"WorkBuddy 已有同名模型，请先在 WorkBuddy 中检查该模型。");
+            }
+            if (hasAllowList && std::find(visible->begin(), visible->end(), Json(model)) == visible->end()) {
+                visible->push_back(model);
+                changes.push_back(Json{{"id", model}, {"before", *position}, {"after", *position}, {"added_available", true}});
+            }
+            continue;
         }
         const auto before = position == list.end() ? Json{} : *position;
         auto newModel = before.is_object() ? before : Json::object();
         newModel.update(Json{{"id", model}, {"name", model}, {"vendor", "OpenAI"},
-                             {"url", inferenceUrl(config)}, {"apiKey", config.key}, {"supportsToolCall", true}});
+                             {"url", url}, {"apiKey", config.key}, {"supportsToolCall", true}});
         if (position == list.end()) list.push_back(newModel);
         else *position = newModel;
 
-        const bool added = visible != data.end() && std::find(visible->begin(), visible->end(), Json(model)) == visible->end();
+        const bool added = hasAllowList && std::find(visible->begin(), visible->end(), Json(model)) == visible->end();
         if (added) visible->push_back(model);
         changes.push_back(Json{{"id", model}, {"before", before}, {"after", newModel}, {"added_available", added}});
     }
+    if (changes.empty() && previous.is_null()) return;
     const Json record{{"changes", std::move(changes)}, {"had_models", hadList}};
-    writeRecord(storage, record);
+    writeRecord(backup, record);
     try {
-        writeFileAtomic(models, data.dump(2) + "\n");
+        const auto updated = data.dump(2) + "\n";
+        if (beforeEdit) updateConfiguration(models, *beforeEdit, updated);
+        else {
+            if (fs::exists(models)) throw UserError(L"模型配置文件已被其他程序创建，请重新检测。");
+            writeFileAtomic(models, updated);
+        }
     } catch (...) {
-        if (!previous.is_null()) writeRecord(storage, previous);
+        if (!previous.is_null()) writeRecord(backup, previous);
         else {
             std::error_code ignored;
-            fs::remove(backupPath(storage), ignored);
+            fs::remove(backup, ignored);
         }
         throw;
     }
 }
 
-void restoreCodeBuddy(const fs::path& models, const fs::path& storage) {
-    if (!hasCodeBuddyBackup(storage)) throw UserError(L"没有可恢复的 CodeBuddy 配置。");
+void restoreLocalModels(Tool tool, const fs::path& models, const fs::path& storage) {
+    if (!hasLocalModelsBackup(tool, storage)) throw UserError(L"没有可恢复的模型配置。");
+    const auto backup = backupPath(tool, storage);
     if (fs::exists(models)) {
         const auto before = readFile(models, configLimit);
         auto data = parseObject(before);
-        restoreRecord(data, loadBackup(storage));
+        restoreRecord(data, loadBackup(backup));
         updateConfiguration(models, before, data.dump(2) + "\n");
     }
-    fs::remove(backupPath(storage));
+    fs::remove(backup);
 }
 
 } // namespace ai

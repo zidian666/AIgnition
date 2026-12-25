@@ -53,7 +53,8 @@ bool allowedProtocol(Tool tool, std::string_view protocol) {
     case Tool::Claude:
     case Tool::ClaudeCode: return protocol == "anthropic";
     case Tool::DeepSeek: return protocol == "openai_chat" || protocol == "openai_responses" || protocol == "anthropic";
-    case Tool::CodeBuddy: return protocol == "openai_chat";
+    case Tool::CodeBuddy:
+    case Tool::WorkBuddy: return protocol == "openai_chat";
     case Tool::Switch: return false;
     }
     return false;
@@ -216,7 +217,8 @@ GatewayConfig parseToolHubConfig(Tool tool, std::string_view body) {
     case Tool::Claude:
     case Tool::ClaudeCode: config.protocol = "anthropic"; break;
     case Tool::DeepSeek:
-    case Tool::CodeBuddy: config.protocol = "openai_chat"; break;
+    case Tool::CodeBuddy:
+    case Tool::WorkBuddy: config.protocol = "openai_chat"; break;
     default: throw UserError(L"当前工具不支持激活配置。");
     }
     config.key = getString(json, "key");

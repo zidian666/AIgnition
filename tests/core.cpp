@@ -192,7 +192,7 @@ void testCodeBuddyRestore(const fs::path& folder) {
     })");
     writeFileAtomic(models, original.dump());
     auto config = parseGatewayConfig(Tool::CodeBuddy, payload("openai_chat", "https://example.invalid/v1", "desk-model"));
-    applyCodeBuddy(config, models, backup);
+    applyLocalModels(Tool::CodeBuddy, config, models, backup);
     auto applied = load();
     require(applied.at("models").size() == 2 && applied.at("models")[0] == original.at("models")[0],
             "Applying configuration changed an unrelated model");
@@ -201,35 +201,35 @@ void testCodeBuddyRestore(const fs::path& folder) {
     require(restoreData.find(mockKey) == restoreData.npos, "Restore record was not encrypted");
 
     config.key = "replacement-test-key";
-    applyCodeBuddy(config, models, backup);
+    applyLocalModels(Tool::CodeBuddy, config, models, backup);
     applied = load();
     require(applied.at("models").size() == 2 && applied.at("models")[1].at("apiKey") == config.key,
             "Reconfiguration created a duplicate model");
     applied["unrelated-edit"] = true;
     writeFileAtomic(models, applied.dump());
-    restoreCodeBuddy(models, backup);
+    restoreLocalModels(Tool::CodeBuddy, models, backup);
     auto expected = original;
     expected["unrelated-edit"] = true;
     require(load() == expected, "Restore discarded unrelated settings");
-    require(!hasCodeBuddyBackup(backup), "Restore record persisted after restoring");
+    require(!hasLocalModelsBackup(Tool::CodeBuddy, backup), "Restore record persisted after restoring");
 
     config.chosenModels = {config.model, "two", "three", "four", "five", "six"};
-    applyCodeBuddy(config, models, backup);
+    applyLocalModels(Tool::CodeBuddy, config, models, backup);
     require(load()["availableModels"].size() == 7 && load()["availableModels"][6] == "six",
             "CodeBuddy did not add all six models");
     config.chosenModels = {config.model, "six"};
-    applyCodeBuddy(config, models, backup);
+    applyLocalModels(Tool::CodeBuddy, config, models, backup);
     require(load()["availableModels"] == Json::array({"other", "desk-model", "six"}),
             "CodeBuddy kept a previously selected model after it was deselected");
-    restoreCodeBuddy(models, backup);
+    restoreLocalModels(Tool::CodeBuddy, models, backup);
     require(load() == expected, "CodeBuddy did not restore all model changes");
     config.chosenModels.clear();
 
-    applyCodeBuddy(config, models, backup);
+    applyLocalModels(Tool::CodeBuddy, config, models, backup);
     applied = load();
     applied.at("models")[1]["url"] = "https://changed.invalid/v1/chat/completions";
     writeFileAtomic(models, applied.dump());
-    rejects([&] { restoreCodeBuddy(models, backup); }, "Restore overwrote a model edited outside the assistant");
+    rejects([&] { restoreLocalModels(Tool::CodeBuddy, models, backup); }, "Restore overwrote a model edited outside the assistant");
     require(load() == applied, "A conflicted restore changed the file");
 }
 
@@ -390,6 +390,62 @@ void testCodeBuddyInstallation(const fs::path& folder) {
             "The official WorkBuddy Code CN executable was not detected");
 }
 
+void testWorkBuddy(const fs::path& folder) {
+    const auto directory = folder / L"WorkBuddy";
+    const auto launcher = directory / L"WorkBuddy.exe";
+    const auto versioned = directory / L"versions" / L"5.1.7" / L"WorkBuddy-app.exe";
+    const auto ide = directory / L"WorkBuddy Code CN.exe";
+    for (const auto& executable : {launcher, versioned, ide}) writeFileAtomic(executable, "test executable");
+    require(detectInstallation(Tool::WorkBuddy, directory).executable == launcher &&
+            detectExecutable(Tool::WorkBuddy, versioned).path == directory,
+            "WorkBuddy launcher or versioned installation root was not detected");
+    require(!detectExecutable(Tool::CodeBuddy, launcher) && !detectExecutable(Tool::WorkBuddy, ide),
+            "WorkBuddy and CodeBuddy IDE executables were confused");
+
+    struct RestoreEnvironment {
+        std::wstring previous = environment(L"WORKBUDDY_CONFIG_DIR");
+        ~RestoreEnvironment() {
+            SetEnvironmentVariableW(L"WORKBUDDY_CONFIG_DIR", previous.empty() ? nullptr : previous.c_str());
+        }
+    } restore;
+    const auto international = folder / L".workbuddy-ai";
+    require(SetEnvironmentVariableW(L"WORKBUDDY_CONFIG_DIR", international.c_str()) &&
+            localModelsFile(Tool::WorkBuddy) == userHome() / L".workbuddy" / L"models.json",
+            "The international profile replaced the domestic WorkBuddy profile");
+    const auto profile = folder / L"workbuddy-profile";
+    require(SetEnvironmentVariableW(L"WORKBUDDY_CONFIG_DIR", profile.c_str()), "Could not isolate the WorkBuddy profile");
+    const auto models = localModelsFile(Tool::WorkBuddy);
+    require(models == profile / L"models.json", "WorkBuddy profile override was ignored");
+    const auto vault = folder / L"workbuddy-vault";
+    const auto readModels = [&] { return Json::parse(readFile(models, 65536)); };
+    const Json original = Json::parse(R"({"models":[{"id":"native","unchanged":true}],"availableModels":[]})");
+    writeFileAtomic(models, original.dump());
+    auto config = parseToolHubConfig(Tool::WorkBuddy,
+        R"({"api":"https://gateway.invalid/v1","key":"test-credential","expires_at":"2030-01-01T00:00:00Z"})");
+    config.chosenModels = listToolHubModels(Tool::WorkBuddy,
+        R"({"data":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"}]})");
+    require(config.protocol == "openai_chat" && config.chosenModels.size() == 5, "WorkBuddy filtered the ToolHub model list");
+    config.model = config.chosenModels.front();
+    applyLocalModels(Tool::WorkBuddy, config, models, vault);
+    const auto configured = readModels();
+    require(configurationMatches(Tool::WorkBuddy, config) && configured["models"].size() == 6 &&
+            configured["models"][0] == original["models"][0] && configured["availableModels"].empty() &&
+            configured["models"][5]["url"] == "https://gateway.invalid/v1/chat/completions",
+            "WorkBuddy did not merge the full selection while preserving its native model and visibility settings");
+    require(hasLocalModelsBackup(Tool::WorkBuddy, vault) && !hasLocalModelsBackup(Tool::CodeBuddy, vault),
+            "WorkBuddy reused the CodeBuddy backup");
+    saveConfiguration(Tool::WorkBuddy, config, vault);
+    removeUninstalledConfiguration(Tool::WorkBuddy, vault);
+    require(readModels() == original && !loadConfiguration(Tool::WorkBuddy, vault) && !hasLocalModelsBackup(Tool::WorkBuddy, vault),
+            "WorkBuddy uninstall did not clear its saved gateway and owned model entries");
+
+    auto conflict = original;
+    conflict["models"].push_back(Json{{"id", "e"}, {"url", "https://native.invalid/v1/chat/completions"}});
+    writeFileAtomic(models, conflict.dump());
+    rejects([&] { applyLocalModels(Tool::WorkBuddy, config, models, vault); }, "An existing WorkBuddy model was overwritten");
+    require(readModels() == conflict && !hasLocalModelsBackup(Tool::WorkBuddy, vault), "WorkBuddy wrote a partial configuration");
+}
+
 void testToolHubContract(const fs::path& folder) {
     const auto response = R"({"api":"https://gateway.invalid/v1","key":"example-key","expires_at":"2030-01-01T02:30:00.125+02:30"})";
     const auto codex = parseToolHubConfig(Tool::Codex, response);
@@ -435,8 +491,9 @@ int main() {
         testClaudeCodeGateway(folder.path);
         testUninstallRoutes(folder.path);
         testCodeBuddyInstallation(folder.path);
+        testWorkBuddy(folder.path);
         testToolHubContract(folder.path / L"toolhub-credentials");
-        std::cout << "Activation contract, DPAPI, desktop detection, CodeBuddy merge/restore, and Claude 3P setup passed\n";
+        std::cout << "Activation contract, DPAPI, desktop detection, local model configuration, and Claude 3P setup passed\n";
         return 0;
     } catch (const UserError& error) {
         std::cerr << utf8(error.message()) << '\n';

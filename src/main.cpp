@@ -27,7 +27,7 @@ constexpr wchar_t configuredUntestedCaption[] = L"已配置 · 待测试";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
 constexpr wchar_t installPathUnsupported[] = L"此harness不支持配置安装目录";
-constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+constexpr DWORD windowStyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 constexpr COLORREF background = RGB(255, 255, 255);
 constexpr COLORREF textColor = RGB(23, 24, 26);
 constexpr COLORREF muted = RGB(96, 101, 108);
@@ -366,6 +366,10 @@ bool Application::create() {
                               workArea.top + (workArea.bottom - workArea.top - height) / 2,
                               width, height, nullptr, nullptr, instance_, this);
     if (!window_) return false;
+    if (const auto menu = GetSystemMenu(window_, FALSE)) {
+        DeleteMenu(menu, SC_SIZE, MF_BYCOMMAND);
+        DeleteMenu(menu, SC_MAXIMIZE, MF_BYCOMMAND);
+    }
     const COLORREF titleFill = RGB(246, 247, 249);
     const auto rounded = DWMWCP_ROUND;
     DwmSetWindowAttribute(window_, DWMWA_CAPTION_COLOR, &titleFill, sizeof(titleFill));
@@ -445,13 +449,9 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
             InvalidateRect(window_, nullptr, TRUE);
         }
         return 0;
-    case WM_GETMINMAXINFO: {
-        RECT size{0, 0, px(770), px(windowHeight)};
-        AdjustWindowRectExForDpi(&size, windowStyle, FALSE, 0, dpi_);
-        auto* limits = reinterpret_cast<MINMAXINFO*>(l);
-        limits->ptMinTrackSize = {size.right - size.left, size.bottom - size.top};
-        return 0;
-    }
+    case WM_SYSCOMMAND:
+        if ((w & 0xfff0) == SC_SIZE || (w & 0xfff0) == SC_MAXIMIZE) return 0;
+        break;
     case WM_CLOSE:
         if (work_.valid()) {
             if (job_ != Job::Install) notice(L"当前操作正在运行，请等待完成。");
@@ -850,7 +850,7 @@ void Application::drawStatus(const DRAWITEMSTRUCT& item) const {
     case ToolStatus: if (installed_) dot = green; break;
     case ManagerStatus: if (manager_) dot = green; break;
     case ImportStatus:
-        if (tool == Tool::CodeBuddy) dot = green;
+        if (usesLocalModelFile(tool)) dot = green;
         else if (managerLaunch_ == LaunchState::Failed) dot = red;
         else if (managerLaunch_ == LaunchState::Requested) dot = amber;
         else if (supportsImport(manager_, tool)) dot = green;
@@ -1022,7 +1022,7 @@ void Application::redraw() {
     show(UninstallTool, static_cast<bool>(installed_));
 
     set(ManagerStatus, versionLabel(manager_));
-    set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" :
+    set(ImportStatus, usesLocalModelFile(tool) ? (tool == Tool::CodeBuddy ? L"IDE 直配" : L"本地配置") :
         managerLaunch_ == LaunchState::Failed ? L"启动失败" :
         managerLaunch_ == LaunchState::Requested ? L"待启动验证" :
         canImport ? L"可配置" : L"未就绪");
@@ -1031,7 +1031,7 @@ void Application::redraw() {
     show(InstallManager, !manager_);
     show(OpenManager, static_cast<bool>(manager_));
     show(UninstallManager, static_cast<bool>(manager_));
-    if (manager_ && tool != Tool::CodeBuddy && !canImport) {
+    if (manager_ && !usesLocalModelFile(tool) && !canImport) {
         show(InstallManager, true);
         show(OpenManager, false);
         set(InstallManager, L"获取新版");
@@ -1844,10 +1844,10 @@ void Application::confirmModels() {
         verified_[static_cast<unsigned>(tool)] = false;
     }
     finishGatewayConfiguration();
-    if (tool == Tool::CodeBuddy) {
-        if (choiceChanged || !applied_) applyCodeBuddy(*config_, codeBuddyModels(), appDataDirectory());
+    if (usesLocalModelFile(tool)) {
+        if (choiceChanged || !applied_) applyLocalModels(tool, *config_, localModelsFile(tool), appDataDirectory());
         synchronizeConfig();
-        notice(L"配置已应用。在 CodeBuddy IDE 中选择所配置的模型。");
+        notice(L"配置已应用。在 " + std::wstring(toolInfo(tool).name) + L" 中选择所配置的模型。");
     } else if (applied_) {
         notice(L"当前配置已应用。");
     } else if (!supportsImport(manager_, tool)) {

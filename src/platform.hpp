@@ -12,8 +12,9 @@ namespace ai {
 
 namespace fs = std::filesystem;
 
-enum class Tool : unsigned { Codex, Claude, ClaudeCode, DeepSeek, CodeBuddy, Switch };
+enum class Tool : unsigned { Codex, Claude, ClaudeCode, DeepSeek, CodeBuddy, WorkBuddy, Switch };
 inline constexpr auto harnessCount = static_cast<unsigned>(Tool::Switch);
+constexpr bool usesLocalModelFile(Tool tool) { return tool == Tool::CodeBuddy || tool == Tool::WorkBuddy; }
 
 struct ToolInfo {
     std::wstring_view name;
