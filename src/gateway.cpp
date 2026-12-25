@@ -1,4 +1,5 @@
 #include "gateway.hpp"
+#include "app_version.h"
 
 #include <wincrypt.h>
 #include <nlohmann/json.hpp>
@@ -248,7 +249,7 @@ GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode) 
     const auto endpoint = activationOverride();
     const bool toolHub = endpoint.empty();
     const auto request = toolHub ? Json{{"code", code}}.dump() :
-        Json{{"activation_code", code}, {"tool", toolInfo(tool).id}, {"client_version", "0.1.0"}}.dump();
+        Json{{"activation_code", code}, {"tool", toolInfo(tool).id}, {"client_version", AIGNITION_VERSION}}.dump();
     SecureZeroMemory(code.data(), code.size());
     const auto response = httpsRequest(L"POST", toolHub ? toolHubActivation : endpoint.c_str(), jsonHeaders, request, limit, toolHub);
     if (toolHub) checkToolHubActivation(response.status);

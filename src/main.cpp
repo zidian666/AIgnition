@@ -1,3 +1,4 @@
+#include "app_version.h"
 #include "configuration.hpp"
 #include "installer.hpp"
 
@@ -21,15 +22,17 @@ namespace {
 
 constexpr wchar_t className[] = L"AIgnition.MainWindow";
 constexpr wchar_t modelWindowClass[] = L"AIgnition.ModelPicker";
+constexpr wchar_t captionVersion[] = L"v" AIGNITION_VERSION_WIDE;
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
 constexpr wchar_t configuredUntestedCaption[] = L"已配置 · 待测试";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
 constexpr wchar_t installPathUnsupported[] = L"此harness不支持配置安装目录";
 constexpr DWORD windowStyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-constexpr COLORREF captionBackground = RGB(27, 27, 27);
+constexpr COLORREF captionBackground = RGB(246, 247, 249);
 constexpr COLORREF captionBlue = RGB(37, 99, 235);
-constexpr COLORREF captionOrange = RGB(245, 158, 11);
+constexpr COLORREF captionOrange = RGB(175, 99, 0);
+constexpr COLORREF captionVersionColor = RGB(98, 105, 114);
 constexpr int captionButtonWidth = 46;
 constexpr COLORREF background = RGB(255, 255, 255);
 constexpr COLORREF textColor = RGB(23, 24, 26);
@@ -369,7 +372,8 @@ bool Application::create() {
     AdjustWindowRectExForDpi(&dimensions, windowStyle, FALSE, 0, dpi_);
     const auto width = std::min(dimensions.right - dimensions.left, workArea.right - workArea.left);
     const auto height = std::min(dimensions.bottom - dimensions.top, workArea.bottom - workArea.top);
-    window_ = CreateWindowExW(0, className, productName, windowStyle,
+    const auto title = std::wstring(productName) + L" " + captionVersion;
+    window_ = CreateWindowExW(0, className, title.c_str(), windowStyle,
                               workArea.left + (workArea.right - workArea.left - width) / 2,
                               workArea.top + (workArea.bottom - workArea.top - height) / 2,
                               width, height, nullptr, nullptr, instance_, this);
@@ -582,6 +586,9 @@ void Application::updateCaptionFrame() {
     contrast.cbSize = sizeof(contrast);
     SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
     const bool custom = !(contrast.dwFlags & HCF_HIGHCONTRASTON);
+    const COLORREF frameColor = custom ? captionBackground : DWMWA_COLOR_DEFAULT;
+    DwmSetWindowAttribute(window_, DWMWA_CAPTION_COLOR, &frameColor, sizeof(frameColor));
+    DwmSetWindowAttribute(window_, DWMWA_BORDER_COLOR, &frameColor, sizeof(frameColor));
     if (custom != customCaption_) {
         customCaption_ = custom;
         SetWindowPos(window_, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -607,9 +614,10 @@ void Application::drawCaption(HDC dc) const {
                                   DEFAULT_PITCH | FF_DONTCARE, L"Arial");
     const auto oldFont = SelectObject(dc, face);
     const auto oldMode = SetBkMode(dc, TRANSPARENT);
-    SIZE leading{}, stem{};
+    SIZE leading{}, stem{}, nameSize{};
     GetTextExtentPoint32W(dc, productName, 2, &leading);
     GetTextExtentPoint32W(dc, L"I", 1, &stem);
+    GetTextExtentPoint32W(dc, productName, std::size(productName) - 1, &nameSize);
     const int x = px(31);
     const int y = (caption.bottom - leading.cy) / 2;
     const int split = x + leading.cx - stem.cx / 2;
@@ -619,6 +627,10 @@ void Application::drawCaption(HDC dc) const {
     ExtTextOutW(dc, x, y, ETO_CLIPPED, &blue, productName, std::size(productName) - 1, nullptr);
     SetTextColor(dc, captionOrange);
     ExtTextOutW(dc, x, y, ETO_CLIPPED, &orange, productName, std::size(productName) - 1, nullptr);
+    SelectObject(dc, secondaryFont_);
+    SetTextColor(dc, captionVersionColor);
+    RECT versionBounds{x + nameSize.cx + px(8), caption.top, caption.right - 2 * px(captionButtonWidth), caption.bottom};
+    DrawTextW(dc, captionVersion, -1, &versionBounds, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     SetTextColor(dc, oldColor);
     SetBkMode(dc, oldMode);
     SelectObject(dc, oldFont);
@@ -628,7 +640,7 @@ void Application::drawCaption(HDC dc) const {
 void Application::drawCaptionButton(const DRAWITEMSTRUCT& item) const {
     const bool close = item.CtlID == CloseWindowButton;
     const bool active = (item.itemState & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
-    const auto fill = !active ? captionBackground : close ? RGB(196, 43, 28) : RGB(65, 65, 65);
+    const auto fill = !active ? captionBackground : close ? RGB(196, 43, 28) : RGB(222, 226, 231);
     SetDCBrushColor(item.hDC, fill);
     FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
@@ -639,7 +651,8 @@ void Application::drawCaptionButton(const DRAWITEMSTRUCT& item) const {
     const float scale = static_cast<float>(dpi_) / 96;
     graphics.TranslateTransform(x, y);
     graphics.ScaleTransform(scale, scale);
-    Gdiplus::Pen pen(Gdiplus::Color(244, 244, 244), 1.15f);
+    const auto ink = paintColor(active && close ? background : textColor);
+    Gdiplus::Pen pen(ink, 1.15f);
     if (close) {
         graphics.DrawLine(&pen, -4.5f, -4.5f, 4.5f, 4.5f);
         graphics.DrawLine(&pen, 4.5f, -4.5f, -4.5f, 4.5f);
@@ -647,7 +660,7 @@ void Application::drawCaptionButton(const DRAWITEMSTRUCT& item) const {
         graphics.DrawLine(&pen, -4.5f, 0.f, 4.5f, 0.f);
     }
     if (item.itemState & ODS_FOCUS) {
-        Gdiplus::Pen outline(Gdiplus::Color(244, 244, 244), 1.f);
+        Gdiplus::Pen outline(ink, 1.f);
         graphics.DrawRectangle(&outline, -19.f, -8.f, 38.f, 16.f);
     }
 }

@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+configure_file(src/app_version.h.in app_version.h @ONLY)
+configure_file(src/app.manifest.in aignition.generated.manifest @ONLY)
 include(FetchContent)
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 FetchContent_Declare(json
@@ -15,7 +17,6 @@ FetchContent_Declare(json
 FetchContent_MakeAvailable(json)
 if(MINGW)
     string(APPEND CMAKE_RC_FLAGS " --use-temp-file")
-    configure_file(src/app.manifest app.manifest COPYONLY)
     configure_file(src/app.ico app.ico COPYONLY)
     execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -dumpspecs
         OUTPUT_VARIABLE gcc_specs COMMAND_ERROR_IS_FATAL ANY)
@@ -35,14 +36,16 @@ add_library(ai_core STATIC
     src/configuration.cpp
 )
 target_include_directories(ai_core PUBLIC src)
+target_include_directories(ai_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(ai_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_link_libraries(ai_core PUBLIC comdlg32 ole32 shell32 version advapi32 uuid
     winhttp crypt32 bcrypt wintrust runtimeobject shlwapi xmllite nlohmann_json::nlohmann_json)
 
 add_executable(AIgnition WIN32 src/main.cpp src/windows.rc)
+target_include_directories(AIgnition PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(AIgnition PRIVATE ai_core comctl32 dwmapi gdiplus)
 set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
+    "${CMAKE_CURRENT_BINARY_DIR}/app_version.h;${CMAKE_CURRENT_BINARY_DIR}/aignition.generated.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico")
 
 if(MSVC)
     target_compile_options(ai_core PRIVATE /utf-8 /W4)
