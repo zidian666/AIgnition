@@ -79,6 +79,22 @@ void testVault(const fs::path& folder) {
     require(loadConfiguration(Tool::CodeBuddy, folder)->key == mockKey, "DPAPI round trip failed");
     require(!loadConfiguration(Tool::Claude, folder), "Credentials were shared across desktop tools");
     rejects([] { unprotect("deadbeef"); }, "Damaged credential unexpectedly decrypted");
+
+    require(!loadRememberedActivation(folder), "An activation was restored before it was saved");
+    RememberedActivation remembered{L"test-activation-激活-123"};
+    remembered.acquiredForTool[static_cast<unsigned>(Tool::Codex)] = true;
+    remembered.acquiredForTool[static_cast<unsigned>(Tool::Claude)] = true;
+    saveRememberedActivation(remembered, folder);
+    const auto activationFile = folder / L"activation-code.dat";
+    const auto encrypted = readFile(activationFile, 65536);
+    require(encrypted.find("test-activation") == encrypted.npos, "Activation code was stored in plaintext");
+    const auto loaded = loadRememberedActivation(folder);
+    require(loaded && loaded->code == remembered.code && loaded->acquiredForTool == remembered.acquiredForTool,
+            "Activation code and associated tools did not survive DPAPI storage");
+    writeFileAtomic(activationFile, "deadbeef");
+    rejects([&] { loadRememberedActivation(folder); }, "Damaged activation record was accepted");
+    saveRememberedActivation(remembered, folder);
+    require(loadRememberedActivation(folder)->code == remembered.code, "Could not replace a damaged activation record");
 }
 
 void testDesktopConfigurationDetection(const fs::path& folder) {

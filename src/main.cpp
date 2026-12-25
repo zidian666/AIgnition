@@ -195,6 +195,7 @@ private:
     void finishClaudeSetup();
     void finishGatewayConfiguration();
     void acquire();
+    void restoreActivationCode();
     void reportDownload(DownloadProgress progress);
     void updateDownloadNotice();
     void cancelDownload();
@@ -383,6 +384,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         layout();
         SetTimer(window_, 1, 450, nullptr);
         refresh();
+        restoreActivationCode();
         return 0;
     case WM_COMMAND:
         if (LOWORD(w) == IDCANCEL && !l && modelChoice_ && !work_.valid()) {
@@ -1306,7 +1308,7 @@ void Application::finishJob() {
     try {
         const auto result = work_.get();
         switch (job_) {
-        case Job::Acquire:
+        case Job::Acquire: {
             closeModelPicker();
             config_ = result.configuration;
             verified_[static_cast<unsigned>(jobTool_)] = false;
@@ -1319,9 +1321,16 @@ void Application::finishJob() {
                 InvalidateRect(get(ToggleMask), nullptr, FALSE);
             }
             synchronizeConfig();
-            notice(config_->model.empty() ? L"已获取 API 配置。网关未返回当前工具可用的模型，可先复制凭证。" :
-                                             L"已获取 API 配置，Key 已加密保存。");
+            std::wstring status = config_->model.empty() ? L"已获取 API 配置。网关未返回当前工具可用的模型。" :
+                                                          L"已获取 API 配置，Key 已加密保存。";
+            try {
+                saveRememberedActivation({activationCode(), acquiredForCode_}, appDataDirectory());
+            } catch (const std::exception&) {
+                status += L"激活码未能保存。";
+            }
+            notice(status);
             break;
+        }
         case Job::Install:
             if (result.install && result.install->external) {
                 storePending_[static_cast<unsigned>(jobTool_)] = true;
@@ -1544,6 +1553,18 @@ void Application::acquire() {
         saveConfiguration(tool, result, folder);
         return WorkResult{std::move(result), {}};
     });
+}
+
+void Application::restoreActivationCode() {
+    try {
+        if (const auto activation = loadRememberedActivation(appDataDirectory())) {
+            set(ActivationCode, activation->code);
+            acquiredForCode_ = activation->acquiredForTool;
+            redraw();
+        }
+    } catch (const std::exception&) {
+        notice(L"无法读取上次使用的激活码，请重新输入。");
+    }
 }
 
 void Application::copyCredential(Control control) {

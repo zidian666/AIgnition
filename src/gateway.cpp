@@ -63,6 +63,10 @@ fs::path configPath(Tool tool, const fs::path& directory) {
     return directory / (wide(toolInfo(tool).id) + L".json");
 }
 
+fs::path activationPath(const fs::path& directory) {
+    return directory / L"activation-code.dat";
+}
+
 std::string getString(const Json& json, std::string_view key, std::string fallback = {}) {
     const auto value = json.find(key);
     if (value == json.end()) return fallback;
@@ -325,6 +329,34 @@ std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& direct
 
 void removeSavedConfiguration(Tool tool, const fs::path& directory) {
     fs::remove(configPath(tool, directory));
+}
+
+void saveRememberedActivation(const RememberedActivation& activation, const fs::path& directory) {
+    auto tools = Json::array();
+    for (unsigned index = 0; index < harnessCount; ++index) {
+        if (activation.acquiredForTool[index]) tools.push_back(toolInfo(static_cast<Tool>(index)).id);
+    }
+    const Json data{{"code", utf8(activation.code)}, {"tools", std::move(tools)}};
+    writeFileAtomic(activationPath(directory), protect(data.dump()));
+}
+
+std::optional<RememberedActivation> loadRememberedActivation(const fs::path& directory) {
+    const auto path = activationPath(directory);
+    if (!fs::exists(path)) return std::nullopt;
+    const auto data = Json::parse(unprotect(readFile(path, limit)), nullptr, false);
+    if (!data.is_object() || !data.contains("tools") || !data.at("tools").is_array()) {
+        throw UserError(L"本地激活码记录格式有误。");
+    }
+    RememberedActivation activation{wide(getString(data, "code"))};
+    if (activation.code.empty() || activation.code.size() > 2048 || activation.code.find(L'\0') != std::wstring::npos) {
+        throw UserError(L"本地激活码格式有误。");
+    }
+    const auto& tools = data.at("tools");
+    for (unsigned index = 0; index < harnessCount; ++index) {
+        const auto id = toolInfo(static_cast<Tool>(index)).id;
+        activation.acquiredForTool[index] = std::find(tools.begin(), tools.end(), id) != tools.end();
+    }
+    return activation;
 }
 
 std::string inferenceUrl(const GatewayConfig& config) {
