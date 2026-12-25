@@ -17,7 +17,7 @@ BEGIN
             VALUE "FileDescription", "AIgnition"
             VALUE "FileVersion", AIGNITION_VERSION
             VALUE "InternalName", "AIgnition"
-            VALUE "OriginalFilename", "AIgnition.exe"
+            VALUE "OriginalFilename", AIGNITION_EXE_NAME
             VALUE "ProductName", "AIgnition"
             VALUE "ProductVersion", AIGNITION_VERSION
         END

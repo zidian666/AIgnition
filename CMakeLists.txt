@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(AIGNITION_EXECUTABLE_NAME "${PROJECT_NAME}-v${PROJECT_VERSION}")
 configure_file(src/app_version.h.in app_version.h @ONLY)
 configure_file(src/app.manifest.in aignition.generated.manifest @ONLY)
 include(FetchContent)
@@ -42,6 +43,7 @@ target_link_libraries(ai_core PUBLIC comdlg32 ole32 shell32 version advapi32 uui
     winhttp crypt32 bcrypt wintrust runtimeobject shlwapi xmllite nlohmann_json::nlohmann_json)
 
 add_executable(AIgnition WIN32 src/main.cpp src/windows.rc)
+set_target_properties(AIgnition PROPERTIES OUTPUT_NAME "${AIGNITION_EXECUTABLE_NAME}")
 target_include_directories(AIgnition PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(AIgnition PRIVATE ai_core comctl32 dwmapi gdiplus)
 set_source_files_properties(src/windows.rc PROPERTIES OBJECT_DEPENDS

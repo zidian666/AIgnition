@@ -10,10 +10,10 @@ Windows x64 免安装配置助手。固定大小的主窗口有工具、管理�
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
-.\build\AIgnition.exe
+.\build\AIgnition-v0.1.0.exe
 ```
 
-构建产物为 `build/AIgnition.exe`。C++ 运行时静态链接，运行助手使用 Windows 自带的组件。解析 JSON 的构建依赖已随源码提供，构建时可以离线。下载桌面应用以及访问网关需要网络。
+构建产物的文件名带有版本号，当前为 `build/AIgnition-v0.1.0.exe`。C++ 运行时静态链接，运行助手使用 Windows 自带的组件。解析 JSON 的构建依赖已随源码提供，构建时可以离线。下载桌面应用以及访问网关需要网络。
 
 ## 使用流程
 
