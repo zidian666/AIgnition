@@ -23,6 +23,7 @@ constexpr wchar_t title[] = L"AI 接入助手";
 constexpr wchar_t className[] = L"AiAccessAssistant.MainWindow";
 constexpr wchar_t modelWindowClass[] = L"AiAccessAssistant.ModelPicker";
 constexpr wchar_t claudeSetupPending[] = L"ClaudeSetupPending";
+constexpr wchar_t configuredUntestedCaption[] = L"已配置 · 待测试";
 constexpr int windowWidth = 860;
 constexpr int windowHeight = 408;
 constexpr wchar_t installPathUnsupported[] = L"此harness不支持配置安装目录";
@@ -668,6 +669,7 @@ void Application::layout() {
     int widestLaunch = launchWidth;
     int configureWidth = 0;
     int apiTextWidth = 0;
+    int minimumStatusWidth = 142;
     const bool downloading = work_.valid() && job_ == Job::Install && installStage_.load() == InstallStage::Downloading;
     int noticeWidth = edge - left;
     int cancelWidth = 0;
@@ -687,6 +689,7 @@ void Application::layout() {
             if (tool == selected()) launchWidth = buttonWidth;
         }
         configureWidth = measure(configureCaption(selected()), bodyFont_) + 24;
+        minimumStatusWidth = measure(configuredUntestedCaption, bodyFont_) + 23;
         if (config_) apiTextWidth = measure(apiAddressCaption(), secondaryFont_) + 4;
         if (downloading) {
             wchar_t status[128]{};
@@ -749,12 +752,12 @@ void Application::layout() {
     place(ApiAddress, field, 269, addressWidth, 32);
     place(CopyApiAddress, field + addressWidth, 270, 32, 30);
 
-    constexpr int launchY = 332, checkWidth = 92, minimumStatusWidth = 76;
-    const int checksRight = std::clamp(field + minimumStatusWidth + 2 * (checkWidth + gap),
+    constexpr int launchY = 332, checkWidth = 78, checkGap = 7;
+    const int checksRight = std::clamp(field + minimumStatusWidth + 2 * (checkWidth + checkGap),
                                        fieldEnd, edge - widestLaunch - gap);
     const int testLeft = checksRight - checkWidth;
-    const int refreshLeft = testLeft - gap - checkWidth;
-    const int statusRight = refreshLeft - gap;
+    const int refreshLeft = testLeft - checkGap - checkWidth;
+    const int statusRight = refreshLeft - checkGap;
     place(LaunchLabel, left, launchY, 120, 40);
     place(ConfigurationStatus, field, launchY, statusRight - field, 40);
     place(Refresh, refreshLeft, launchY, checkWidth, 40);
@@ -1033,7 +1036,7 @@ void Application::redraw() {
     set(ConfigurationStatus, config_ && config_->expired() ? L"Key 已到期" :
         canUse && config_->availableModels.empty() ? L"缺少可用模型" :
         applied_ && verified_[index] ? L"连接正常" :
-        applied_ ? L"已配置 · 待测试" : pending_[index] ? L"待确认" : L"待配置");
+        applied_ ? configuredUntestedCaption : pending_[index] ? L"待确认" : L"待配置");
     for (const auto control : {ToolSelector, InstallTool, UninstallTool, ChooseManagerPath,
                               ViewManagerPath, InstallManager, OpenManager, UninstallManager, ActivationCode, ToggleMask,
                               Refresh}) enable(control, !busy);
