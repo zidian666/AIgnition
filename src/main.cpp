@@ -747,9 +747,9 @@ void Application::layout() {
     place(ActivationCode, field + 14, 234, fieldWidth - 88, 23);
     place(CopyActivation, fieldEnd - 70, 229, 33, 30);
     place(ToggleMask, fieldEnd - 37, 229, 33, 30);
-    place(Acquire, right, 226, halfWidth, 36);
-    place(CopyKey, secondAction, 226, edge - secondAction, 36);
-    place(Configure, right, 269, std::clamp(configureWidth, halfWidth, actionsWidth), 32);
+    place(Acquire, right, 226, halfWidth, 32);
+    place(CopyKey, secondAction, 226, edge - secondAction, 32);
+    place(Configure, right, 269, std::clamp(configureWidth, halfWidth, actionsWidth), 36);
     const auto addressWidth = std::min(apiTextWidth, fieldWidth - 32);
     place(ApiAddress, field, 269, addressWidth, 32);
     place(CopyApiAddress, field + addressWidth, 270, 32, 30);
