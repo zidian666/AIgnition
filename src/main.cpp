@@ -983,7 +983,8 @@ void Application::redraw() {
     const bool busy = work_.valid();
     const bool canImport = supportsImport(manager_, tool);
     const bool canUse = config_ && !config_->expired();
-    if (modelChoice_ && (!canUse || modelChoice_->tool != tool || modelChoice_->available != config_->availableModels)) {
+    if (modelChoice_ && (!installed_ || !canUse || modelChoice_->tool != tool ||
+                        modelChoice_->available != config_->availableModels)) {
         closeModelPicker();
     }
     set(ToolLabel, tool == Tool::ClaudeCode ? L"命令行工具" : L"桌面工具");
@@ -1037,7 +1038,7 @@ void Application::redraw() {
     enable(CopyActivation, !busy && hasCode);
     enable(CopyApiAddress, !busy && config_.has_value());
     enable(CopyKey, !busy && canUse);
-    enable(Configure, !busy && canUse && !config_->availableModels.empty());
+    enable(Configure, !busy && (!installed_ || (canUse && !config_->availableModels.empty())));
     set(Configure, modelChoice_ ? L"收起" : configureCaption(tool));
     enable(ModelList, !busy && modelChoice_.has_value());
     enable(CancelModels, !busy && modelChoice_.has_value());
@@ -1736,6 +1737,10 @@ void Application::modelListChanged(const NMLISTVIEW& change) {
 }
 
 void Application::configure() {
+    if (!installed_) {
+        notice(L"当前工具未安装，请先安装。");
+        return;
+    }
     if (modelChoice_) {
         closeModelPicker();
         redraw();
