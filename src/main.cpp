@@ -73,7 +73,7 @@ enum Control : int {
     ManagerLabel, ManagerName, ManagerStatus, ImportStatus, ManagerPath, ChooseManagerPath,
     ViewManagerPath, InstallManager, OpenManager, UninstallManager,
     ActivationLabel, ActivationCode, ToggleMask, Acquire, CopyApi, Configure, ApiAddress,
-    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, Refresh, Restore,
+    LaunchLabel, ConfigurationStatus, Test, Launch, Notice, CancelDownload, Refresh,
     ModelList, ModelSummary, ModelWarning, ConfirmModels, CancelModels, EndControls, LocateTool
 };
 
@@ -175,6 +175,7 @@ private:
     void finishClaudeSetup();
     void finishGatewayConfiguration();
     void acquire();
+    void cancelDownload();
     void copyApi();
     void configure();
     void confirmModels();
@@ -187,11 +188,11 @@ private:
     void updateModelSummary(bool added = false);
     std::vector<std::string> checkedModels() const;
     void test();
-    void restore();
     void synchronizeConfig();
     void onTimer();
     void checkUninstalls();
-    void showUninstalled(Tool tool);
+    void trackUninstall(Tool tool, const Installation& target);
+    void completeUninstall(Tool tool);
     void finishJob();
     void startJob(Job job, Tool tool, const std::wstring& status, std::function<WorkResult()> run);
     void notice(const std::wstring& value);
@@ -233,6 +234,7 @@ private:
     std::array<bool, harnessCount> pending_{};
     std::array<bool, harnessCount> verified_{};
     std::atomic<InstallStage> installStage_ = InstallStage::Downloading;
+    std::stop_source downloadStop_;
     std::future<WorkResult> work_;
     InstallStage shownInstallStage_ = InstallStage::Downloading;
     std::wstring launchGuidance_;
@@ -361,6 +363,10 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
         return 0;
     case WM_NOTIFY: {
         const auto* notification = reinterpret_cast<const NMHDR*>(l);
+        if (notification->idFrom == CancelDownload && (notification->code == NM_CLICK || notification->code == NM_RETURN)) {
+            cancelDownload();
+            return 0;
+        }
         if (notification->idFrom == ModelList && notification->code == LVN_ITEMCHANGED) {
             modelListChanged(*reinterpret_cast<const NMLISTVIEW*>(l));
             return 0;
@@ -408,7 +414,7 @@ LRESULT Application::message(UINT message, WPARAM w, LPARAM l) {
     }
     case WM_CLOSE:
         if (work_.valid()) {
-            notice(L"当前操作正在运行。安装窗口可以用自己的取消按钮关闭。");
+            if (job_ != Job::Install) notice(L"当前操作正在运行，请等待完成。");
             return 0;
         }
         break;
@@ -548,8 +554,8 @@ void Application::createControls() {
     button(Test, L"测试连接");
     button(Launch, L"启动 Codex");
     create(Notice, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
+    create(CancelDownload, WC_LINK, L"<a>取消</a>", WS_TABSTOP);
     button(Refresh, L"重新检测");
-    button(Restore, L"恢复配置");
 
     modelWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, modelWindowClass, L"选择模型", WS_POPUP | WS_CLIPCHILDREN,
                                    0, 0, 0, 0, window_, nullptr, instance_, this);
@@ -598,7 +604,8 @@ void Application::setFonts() {
         if (control == ToolLabel || control == ManagerLabel || control == ManagerName ||
             control == ActivationLabel || control == LaunchLabel || control == Launch) face = labelFont_;
         if (control == ToolPath || control == ManagerPath || control == ApiAddress || control == Notice ||
-            control == Restore || control == ToolPathAction ||
+            control == CancelDownload ||
+            control == ToolPathAction ||
             control == ChooseManagerPath || control == ViewManagerPath || control == OpenManager ||
             control == UninstallTool || control == UninstallManager || control == ModelSummary || control == ModelWarning ||
             control == ModelList || control == ConfirmModels || control == CancelModels) face = secondaryFont_;
@@ -628,6 +635,9 @@ void Application::layout() {
     const int edge = width - 18;
     int launchWidth = 164;
     int widestLaunch = launchWidth;
+    const bool downloading = work_.valid() && job_ == Job::Install && installStage_.load() == InstallStage::Downloading;
+    int noticeWidth = edge - left;
+    int cancelWidth = 0;
     if (const auto dc = GetDC(window_)) {
         const auto measure = [&](std::wstring_view text, HFONT font) {
             const auto oldFont = SelectObject(dc, font);
@@ -642,6 +652,12 @@ void Application::layout() {
             const int buttonWidth = std::max(164, measure(caption, labelFont_) + 26);
             widestLaunch = std::max(widestLaunch, buttonWidth);
             if (tool == selected()) launchWidth = buttonWidth;
+        }
+        if (downloading) {
+            wchar_t status[128]{};
+            GetWindowTextW(get(Notice), status, static_cast<int>(std::size(status)));
+            cancelWidth = measure(L"取消", secondaryFont_) + 4;
+            noticeWidth = std::min(noticeWidth - cancelWidth, measure(status, secondaryFont_) + 10);
         }
         ReleaseDC(window_, dc);
     }
@@ -702,9 +718,9 @@ void Application::layout() {
     place(Refresh, fieldEnd - detectWidth, launchY, detectWidth, 40);
     place(Test, right, launchY, edge - launchWidth - gap - right, 40);
     place(Launch, edge - launchWidth, launchY, launchWidth, 40);
-    const bool showRestore = (GetWindowLongPtrW(get(Restore), GWL_STYLE) & WS_VISIBLE) != 0;
-    place(Notice, left, 377, (showRestore ? fieldEnd : edge) - left, 29);
-    place(Restore, right, 377, smallAction, 25);
+    place(Notice, left, 377, noticeWidth, 29);
+    place(CancelDownload, left + noticeWidth, 377, cancelWidth, 29);
+    show(CancelDownload, downloading);
     positionModelPicker();
 }
 
@@ -810,7 +826,7 @@ void Application::drawButton(const DRAWITEMSTRUCT& item) const {
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
     const bool removesProgram = id == UninstallTool || id == UninstallManager;
     const bool secondary = removesProgram || id == ToolPathAction || id == ChooseManagerPath ||
-        id == ViewManagerPath || id == OpenManager || id == Restore || id == CancelModels;
+        id == ViewManagerPath || id == OpenManager || id == CancelModels;
     const bool acquired = id == Acquire && config_ && !config_->expired() &&
         GetWindowTextLengthW(get(ActivationCode)) == 0 && !work_.valid();
     const bool primary = id == Launch && !disabled;
@@ -943,7 +959,7 @@ void Application::redraw() {
     set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" :
         managerLaunch_ == LaunchState::Failed ? L"启动失败" :
         managerLaunch_ == LaunchState::Requested ? L"待启动验证" :
-        canImport ? L"可导入" : L"未就绪");
+        canImport ? L"可配置" : L"未就绪");
     set(ManagerPath, manager_ ? manager_.path.wstring() : destination(Tool::Switch).wstring());
     show(ChooseManagerPath, !manager_);
     show(InstallManager, !manager_);
@@ -977,17 +993,16 @@ void Application::redraw() {
     enable(CancelModels, !busy && modelChoice_.has_value());
     if (modelChoice_) updateModelSummary();
     enable(Test, !busy && canUse && applied_);
-    const bool canRestore = tool == Tool::CodeBuddy ? hasCodeBuddyBackup(appDataDirectory()) :
-                            manager_ && (applied_ || pending_[index]);
-    show(Restore, canRestore);
-    enable(Restore, !busy && canRestore);
     layout();
     for (const auto control : {ToolStatus, ManagerStatus, ImportStatus, ConfigurationStatus, Acquire, Launch}) {
         InvalidateRect(get(control), nullptr, FALSE);
     }
 }
 
-void Application::notice(const std::wstring& value) { set(Notice, value); }
+void Application::notice(const std::wstring& value) {
+    set(Notice, value);
+    if (job_ == Job::Install) layout();
+}
 
 void Application::launch(Tool tool, const Installation& installation, std::wstring guidance) {
     fs::path project;
@@ -1085,12 +1100,15 @@ void Application::onTimer() {
                 shownInstallStage_ = stage;
                 switch (stage) {
                 case InstallStage::Downloading: notice(L"正在下载官方安装包…"); break;
+                case InstallStage::Cancelling: notice(L"正在取消下载…"); break;
                 case InstallStage::Checking: notice(L"正在校验官方安装包…"); break;
                 case InstallStage::Unpacking:
                     notice(jobTool_ == Tool::ClaudeCode ? L"正在解压 Claude Code 安装包…" : L"正在解压 CC Switch 便携版…");
                     break;
-                case InstallStage::Running: notice(L"安装包已下载。请在官方安装向导中完成安装。"); break;
+                case InstallStage::Installing: notice(L"正在安装…"); break;
+                case InstallStage::Running: notice(L"正在安装…请在安装向导中完成操作。"); break;
                 case InstallStage::Deploying: notice(L"Windows 正在部署安装包…"); break;
+                case InstallStage::OpeningStore: notice(L"正在打开 Microsoft Store…"); break;
                 }
             }
         }
@@ -1134,27 +1152,57 @@ void Application::checkUninstalls() {
     nextUninstallCheck_ = now + std::chrono::seconds(2);
     for (unsigned index = 0; index < pendingUninstalls_.size(); ++index) {
         auto& pending = pendingUninstalls_[index];
-        if (!pending) continue;
-        if (now >= pending->deadline) {
-            pending.reset();
-            continue;
-        }
         const auto tool = static_cast<Tool>(index);
-        const auto remaining = pending->target.executable.empty() ? detectInstallation(tool, {}) :
-            detectExecutable(tool, pending->target.executable);
-        if (sameInstallation(pending->target, remaining)) continue;
-        pending.reset();
-        if (tool == Tool::Switch || tool == selected()) {
-            refresh();
-            showUninstalled(tool);
+        if (pending && now >= pending->deadline) pending.reset();
+        if (pending) {
+            const auto remaining = pending->target.executable.empty() ? detectInstallation(tool, {}) :
+                detectExecutable(tool, pending->target.executable);
+            if (sameInstallation(pending->target, remaining)) continue;
+        } else {
+            if (tool == Tool::Switch || readPreference(preferenceKey(L"UninstallPending.", tool)) != L"1" ||
+                detectInstallation(tool, preferred(tool))) continue;
         }
+        completeUninstall(tool);
     }
 }
 
-void Application::showUninstalled(Tool tool) {
+void Application::trackUninstall(Tool tool, const Installation& target) {
+    pendingUninstalls_[static_cast<unsigned>(tool)] =
+        PendingUninstall{target, std::chrono::steady_clock::now() + std::chrono::minutes(10)};
+    if (tool != Tool::Switch) writePreference(preferenceKey(L"UninstallPending.", tool), L"1");
+}
+
+void Application::completeUninstall(Tool tool) {
     const auto name = std::wstring(toolInfo(tool).name);
-    const auto anotherCopy = tool == Tool::Switch ? static_cast<bool>(manager_) : static_cast<bool>(installed_);
-    notice(L"已卸载 " + name + (anotherCopy ? L"，仍检测到另一安装副本。" : L"。"));
+    const auto index = static_cast<unsigned>(tool);
+    pendingUninstalls_[index].reset();
+    const bool anotherCopy = static_cast<bool>(detectInstallation(tool, preferred(tool)));
+    const bool relevant = tool == Tool::Switch || tool == selected();
+    std::wstring message = L"已卸载 " + name + L"。";
+    if (tool != Tool::Switch) {
+        writePreference(preferenceKey(L"UninstallPending.", tool), L"");
+        if (!anotherCopy) {
+            pending_[index] = false;
+            verified_[index] = false;
+            storePending_[index] = false;
+            if (tool == selected()) closeModelPicker();
+            try {
+                removeUninstalledConfiguration(tool, appDataDirectory());
+                message += L"再次安装后请重新配置。";
+            } catch (const UserError& error) {
+                message += L"部分配置未能清理。" + error.message();
+                notice(message);
+            } catch (const std::exception&) {
+                message += L"部分配置未能清理，请检查配置文件权限或格式。";
+                notice(message);
+            }
+        }
+    }
+    if (anotherCopy) message += L"仍检测到另一安装副本。";
+    if (relevant) {
+        refresh();
+        notice(message);
+    }
 }
 
 void Application::finishJob() {
@@ -1207,13 +1255,13 @@ void Application::finishJob() {
             }
             break;
         case Job::Uninstall: {
-            refresh();
             const auto name = std::wstring(toolInfo(jobTool_).name);
             const auto& [code, stillInstalled, target] = *result.uninstall;
             if (code == ERROR_CANCELLED || code == ERROR_INSTALL_USEREXIT ||
                 code == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
                 notice(L"已取消卸载 " + name + L"。");
             } else if (code == ERROR_SUCCESS_REBOOT_REQUIRED || code == ERROR_SUCCESS_REBOOT_INITIATED) {
+                trackUninstall(jobTool_, target);
                 notice(L"请重启 Windows 以完成 " + name + L" 的卸载。");
             } else if (code == ERROR_NOT_FOUND) {
                 notice(L"未找到 " + name + L" 注册的卸载程序。请通过原安装渠道卸载。");
@@ -1221,11 +1269,10 @@ void Application::finishJob() {
                 notice(L"卸载 " + name + L" 失败（Windows 错误 " + launchError(code) + L"）。");
             } else if (stillInstalled) {
                 // NSIS can launch a temporary copy of the wizard and exit before removal begins.
-                pendingUninstalls_[static_cast<unsigned>(jobTool_)] =
-                    PendingUninstall{target, std::chrono::steady_clock::now() + std::chrono::minutes(10)};
+                trackUninstall(jobTool_, target);
                 notice(L"请在 " + name + L" 的卸载向导中完成操作，助手会自动重新检测。");
             } else {
-                showUninstalled(jobTool_);
+                completeUninstall(jobTool_);
             }
             break;
         }
@@ -1287,6 +1334,9 @@ void Application::finishClaudeSetup() {
 }
 
 void Application::install(Tool tool) {
+    if (tool != Tool::Switch && !installed_ && readPreference(preferenceKey(L"UninstallPending.", tool)) == L"1") {
+        completeUninstall(tool);
+    }
     bool offlineCodex = false;
     if (tool == Tool::Codex && !storePending_[static_cast<unsigned>(tool)]) {
         const auto answer = MessageBoxW(window_, L"使用 ToolHub 下载 Codex 离线安装包？\n\n"
@@ -1302,14 +1352,28 @@ void Application::install(Tool tool) {
             path = path.parent_path() / L"CC Switch 4.0.60";
         }
     }
-    shownInstallStage_ = InstallStage::Downloading;
+    const bool openStore = tool == Tool::Codex && !offlineCodex;
+    shownInstallStage_ = openStore ? InstallStage::OpeningStore : InstallStage::Downloading;
     installStage_.store(shownInstallStage_);
-    startJob(Job::Install, tool, tool == Tool::Codex && !offlineCodex ? L"正在打开 Microsoft Store…" : L"正在下载安装包…",
-             [this, tool, path, offlineCodex] {
-                 return WorkResult{{}, installDesktopTool(window_, tool, path, offlineCodex, [this](InstallStage stage) {
-                     installStage_.store(stage);
+    downloadStop_ = std::stop_source{};
+    startJob(Job::Install, tool, openStore ? L"正在打开 Microsoft Store…" : L"正在下载安装包…",
+             [this, tool, path, offlineCodex, stop = downloadStop_.get_token()] {
+                 return WorkResult{{}, installDesktopTool(window_, tool, path, offlineCodex, stop, [this](InstallStage stage) {
+                     auto previous = installStage_.load();
+                     do {
+                         if (previous == InstallStage::Cancelling) throw DownloadCancelled();
+                     } while (!installStage_.compare_exchange_weak(previous, stage));
                  })};
              });
+}
+
+void Application::cancelDownload() {
+    if (job_ != Job::Install || !work_.valid()) return;
+    auto stage = InstallStage::Downloading;
+    if (!installStage_.compare_exchange_strong(stage, InstallStage::Cancelling)) return;
+    downloadStop_.request_stop();
+    shownInstallStage_ = InstallStage::Cancelling;
+    notice(L"正在取消下载…");
 }
 
 void Application::uninstall(Tool tool) {
@@ -1324,6 +1388,7 @@ void Application::uninstall(Tool tool) {
 
     const auto name = std::wstring(toolInfo(tool).name);
     const auto caption = L"卸载 " + name;
+    const auto cleanup = tool == Tool::Switch ? L"" : L"\n\n卸载后将清除该工具的 API 配置。再次安装后需要重新配置。";
     fs::path managed;
     if (tool == Tool::ClaudeCode) {
         managed = readPreference(preferenceKey(L"ManagedPortable.", tool));
@@ -1333,7 +1398,7 @@ void Application::uninstall(Tool tool) {
     case UninstallRoute::Windows: {
         const auto message = L"确定卸载 " + name + L"？\n\n" + current.path.wstring() +
             (current.packageFullName.empty() ? L"\n\n确认后将运行该应用的卸载程序。" :
-             L"\n\nWindows 将从当前用户移除此应用。该应用的本地数据可能会被删除。");
+             L"\n\nWindows 将从当前用户移除此应用。该应用的本地数据可能会被删除。") + cleanup;
         if (MessageBoxW(window_, message.c_str(), caption.c_str(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK) return;
         pendingUninstalls_[static_cast<unsigned>(tool)].reset();
         startJob(Job::Uninstall, tool, L"正在卸载 " + name + L"…", [owner = window_, tool, current, location] {
@@ -1347,10 +1412,11 @@ void Application::uninstall(Tool tool) {
         return;
     }
     case UninstallRoute::ExternalClaudeCode:
-        if (MessageBoxW(window_, (L"请通过原安装方式卸载 Claude Code。\n\n" + current.path.wstring() +
+        if (MessageBoxW(window_, (L"请通过原安装方式卸载 Claude Code。\n\n" + current.path.wstring() + cleanup +
                                   L"\n\n要打开程序所在的文件夹吗？").c_str(), L"卸载 Claude Code",
-                        MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES && !openShell(current.path.wstring())) {
-            throw UserError(L"无法打开程序所在的文件夹。");
+                        MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES) {
+            if (!openShell(current.path.wstring())) throw UserError(L"无法打开程序所在的文件夹。");
+            trackUninstall(tool, current);
         }
         return;
     case UninstallRoute::PortableFile:
@@ -1358,14 +1424,13 @@ void Application::uninstall(Tool tool) {
     }
 
     const auto message = L"将以下程序文件移入回收站？\n\n" + current.executable.wstring() +
-                         L"\n\n配置、项目和同目录的其他文件会保留。";
+                         L"\n\n项目和同目录的其他文件会保留。" + cleanup;
     if (MessageBoxW(window_, message.c_str(), caption.c_str(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK) return;
     if (!recycleProgramFile(window_, tool, current, managed)) {
         refresh();
         throw UserError(L"程序文件未移除。请先退出程序，再试一次。");
     }
-    refresh();
-    notice(L"已移除 " + name + L" 的程序文件，配置已保留。");
+    completeUninstall(tool);
 }
 
 void Application::acquire() {
@@ -1671,21 +1736,6 @@ void Application::test() {
     });
 }
 
-void Application::restore() {
-    const auto tool = selected();
-    if (tool == Tool::CodeBuddy) {
-        if (MessageBoxW(window_, L"恢复本助手应用配置前的 CodeBuddy 模型条目？", title,
-                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
-        restoreCodeBuddy(codeBuddyModels(), appDataDirectory());
-        synchronizeConfig();
-        notice(L"已恢复先前的模型条目。");
-        redraw();
-        return;
-    }
-    launch(Tool::Switch, manager_, tool == Tool::DeepSeek ? L"请在 CC Switch 的 DeepSeek Harness 页移除此供应商。" :
-                                                          L"请在 CC Switch 切回原供应商，并重新启动应用。");
-}
-
 void Application::command(Control control, unsigned notification) {
     if (control == ActivationCode && (notification == EN_SETFOCUS || notification == EN_KILLFOCUS)) {
         InvalidateRect(window_, &activationFrame_, FALSE);
@@ -1731,7 +1781,6 @@ void Application::command(Control control, unsigned notification) {
         SetFocus(get(Configure));
         break;
     case Test: test(); break;
-    case Restore: restore(); break;
     case ToggleMask:
         visibleCode_ = !visibleCode_;
         SendMessageW(get(ActivationCode), EM_SETPASSWORDCHAR, visibleCode_ ? 0 : 0x25cf, 0);
@@ -1770,7 +1819,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CoUninitialize();
         return 1;
     }
-    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
+    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_LINK_CLASS};
     InitCommonControlsEx(&common);
     ai::Application app(instance);
     if (!app.create()) {

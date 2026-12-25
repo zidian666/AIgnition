@@ -164,11 +164,12 @@ fs::path systemTool(const wchar_t* name) {
 }
 
 std::optional<DownloadInfo> downloadToolHub(std::wstring_view product, std::wstring_view variant, const fs::path& file,
-                                            std::uint64_t limit, const std::function<void(InstallStage)>& report) {
+                                            std::uint64_t limit, std::stop_token stop,
+                                            const std::function<void(InstallStage)>& report) {
     const auto url = toolHubDownload + std::wstring(product) + L"&" + std::wstring(variant);
     DownloadInfo info;
     try {
-        downloadFile(url, file, limit, &info);
+        downloadFile(url, file, limit, stop, &info);
     } catch (const DownloadError&) {
         return std::nullopt;
     }
@@ -233,24 +234,24 @@ void verifyMsixIdentity(Tool tool, const fs::path& package) {
     fail();
 }
 
-std::string downloadClaudeCode(std::wstring_view repository, const fs::path& staging) {
+std::string downloadClaudeCode(std::wstring_view repository, const fs::path& staging, std::stop_token stop) {
     const auto versionFile = staging / L"release-version";
-    downloadFile(std::wstring(repository) + L"/latest", versionFile, 128);
+    downloadFile(std::wstring(repository) + L"/latest", versionFile, 128, stop);
     auto version = readFile(versionFile, 128);
     const auto last = version.find_last_not_of(" \r\n\t");
     if (last != version.npos) version.resize(last + 1);
     checkClaudeCodeVersion(version);
     downloadFile(std::wstring(repository) + L"/" + wide(version) + L"/win32-x64/claude.exe",
-                 staging / L"claude.exe", 512 * MiB);
+                 staging / L"claude.exe", 512 * MiB, stop);
     return version;
 }
 
-std::string downloadClaudeCodePackage(std::wstring_view registry, const fs::path& staging,
+std::string downloadClaudeCodePackage(std::wstring_view registry, const fs::path& staging, std::stop_token stop,
                                       const std::function<void(InstallStage)>& report) {
     const auto packageUrl = std::wstring(registry) + claudeCodePackage;
     const auto metadata = staging / L"package.json";
     constexpr auto metadataLimit = 64 * 1024;
-    downloadFile(packageUrl + L"/latest", metadata, metadataLimit);
+    downloadFile(packageUrl + L"/latest", metadata, metadataLimit, stop);
     const auto release = nlohmann::json::parse(readFile(metadata, metadataLimit), nullptr, false);
     if (!release.is_object() || !release.contains("version") || !release["version"].is_string()) {
         throw DownloadError(L"普通网络不能下载。Claude Code npm 渠道未返回有效版本号。");
@@ -259,7 +260,7 @@ std::string downloadClaudeCodePackage(std::wstring_view registry, const fs::path
     checkClaudeCodeVersion(version);
 
     const auto archive = staging / L"claude-code.tgz";
-    downloadFile(packageUrl + L"/-/claude-code-win32-x64-" + wide(version) + L".tgz", archive, 512 * MiB);
+    downloadFile(packageUrl + L"/-/claude-code-win32-x64-" + wide(version) + L".tgz", archive, 512 * MiB, stop);
     report(InstallStage::Unpacking);
     const auto args = L"-xf \"" + archive.wstring() + L"\" -C \"" + staging.wstring() +
                       L"\" --strip-components 1 package/claude.exe";
@@ -269,26 +270,27 @@ std::string downloadClaudeCodePackage(std::wstring_view registry, const fs::path
     return version;
 }
 
-std::string fetchClaudeCode(const fs::path& staging, const std::function<void(InstallStage)>& report) {
+std::string fetchClaudeCode(const fs::path& staging, std::stop_token stop, const std::function<void(InstallStage)>& report) {
     for (const auto* source : {claudeCodeReleases, claudeCodeBucket}) {
         try {
-            return downloadClaudeCode(source, staging);
+            return downloadClaudeCode(source, staging, stop);
         } catch (const DownloadError&) {
             fs::remove(staging / L"claude.exe");
         }
     }
     try {
-        return downloadClaudeCodePackage(npmRegistry, staging, report);
+        return downloadClaudeCodePackage(npmRegistry, staging, stop, report);
     } catch (const DownloadError&) {
-        return downloadClaudeCodePackage(npmMirror, staging, report);
+        return downloadClaudeCodePackage(npmMirror, staging, stop, report);
     }
 }
 
-InstallResult installClaudeCode(const fs::path& destination, const std::function<void(InstallStage)>& report) {
+InstallResult installClaudeCode(const fs::path& destination, std::stop_token stop,
+                               const std::function<void(InstallStage)>& report) {
     const TempDirectory staging(destination.parent_path());
     const auto binary = staging.path / L"claude.exe";
-    const auto mirror = downloadToolHub(L"claude-code", L"arch=x64&format=exe", binary, 512 * MiB, report);
-    const auto version = mirror ? mirror->version : wide(fetchClaudeCode(staging.path, report));
+    const auto mirror = downloadToolHub(L"claude-code", L"arch=x64&format=exe", binary, 512 * MiB, stop, report);
+    const auto version = mirror ? mirror->version : wide(fetchClaudeCode(staging.path, stop, report));
     report(InstallStage::Checking);
     if (!fs::is_regular_file(fs::symlink_status(binary)) || !signedBy(binary, L"Anthropic, PBC") ||
         !detectExecutable(Tool::ClaudeCode, binary)) {
@@ -296,6 +298,7 @@ InstallResult installClaudeCode(const fs::path& destination, const std::function
     }
 
     requireEmptyDirectory(destination, Tool::ClaudeCode);
+    report(InstallStage::Installing);
     fs::create_directories(destination);
     const auto executable = destination / L"claude.exe";
     if (!MoveFileExW(binary.c_str(), executable.c_str(), MOVEFILE_WRITE_THROUGH)) {
@@ -306,7 +309,7 @@ InstallResult installClaudeCode(const fs::path& destination, const std::function
     return {false, std::move(installation), {}};
 }
 
-void unpackSwitch(const fs::path& archive, const fs::path& destination) {
+void unpackSwitch(const fs::path& archive, const fs::path& destination, const std::function<void(InstallStage)>& report) {
     fs::create_directories(destination.parent_path());
     const TempDirectory staging(destination.parent_path());
     const auto args = L"-xf \"" + archive.wstring() + L"\" -C \"" + staging.path.wstring() +
@@ -315,6 +318,7 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination) {
         !fs::is_regular_file(staging.path / L"portable.ini")) {
         throw UserError(L"无法解压官方 CC Switch 便携包。");
     }
+    report(InstallStage::Installing);
     if (reusableSwitchFolder(destination)) {
         const auto source = staging.path / L"cc-switch.exe";
         const auto target = destination / L"cc-switch.exe";
@@ -343,12 +347,13 @@ InstallResult openCodexStore() {
     return {true, {}, L"请在 Microsoft Store 中完成安装。"};
 }
 
-InstallResult installCodexOffline(HWND owner, const std::function<void(InstallStage)>& report) {
+InstallResult installCodexOffline(HWND owner, std::stop_token stop, const std::function<void(InstallStage)>& report) {
     const TempDirectory work(appDataDirectory() / L"Downloads");
     const auto package = work.path / L"ChatGPT.msix";
     const auto license = work.path / L"ChatGPT-License.xml";
-    if (!downloadToolHub(L"codex-desktop", L"arch=all&format=xml", license, MiB, [](InstallStage) {}) ||
-        !downloadToolHub(L"codex-desktop", L"arch=x64&format=msix", package, 1500 * MiB, report)) {
+    if (!downloadToolHub(L"codex-desktop", L"arch=all&format=xml", license, MiB, stop, [](InstallStage) {}) ||
+        !downloadToolHub(L"codex-desktop", L"arch=x64&format=msix", package, 1500 * MiB, stop, report)) {
+        report(InstallStage::OpeningStore);
         return openCodexStore();
     }
     verifyMsixIdentity(Tool::Codex, package);
@@ -366,22 +371,22 @@ InstallResult installCodexOffline(HWND owner, const std::function<void(InstallSt
 
 } // namespace
 
-InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex,
+InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex, std::stop_token stop,
                                  const std::function<void(InstallStage)>& report) {
     if (tool == Tool::Codex) {
-        return offlineCodex ? installCodexOffline(owner, report) : openCodexStore();
+        return offlineCodex ? installCodexOffline(owner, stop, report) : openCodexStore();
     }
 
     if (toolInfo(tool).configurablePath) requireEmptyDirectory(destination, tool);
-    if (tool == Tool::ClaudeCode) return installClaudeCode(destination, report);
+    if (tool == Tool::ClaudeCode) return installClaudeCode(destination, stop, report);
     const TempDirectory work(appDataDirectory() / L"Downloads");
     if (tool == Tool::Switch) {
         const auto zip = work.path / L"CC-Switch.zip";
-        downloadFile(ccSwitchUrl, zip, 128 * MiB);
+        downloadFile(ccSwitchUrl, zip, 128 * MiB, stop);
         report(InstallStage::Checking);
         verifySha256(zip, ccSwitchHash);
         report(InstallStage::Unpacking);
-        unpackSwitch(zip, destination);
+        unpackSwitch(zip, destination, report);
         auto installation = detectExecutable(tool, destination / L"cc-switch.exe");
         if (installation && installation.version.empty()) installation.version = L"4.0.60";
         return {false, std::move(installation), {}};
@@ -393,7 +398,7 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
     case Tool::Claude: {
         const auto package = work.path / L"Claude.msix";
         DWORD deploymentError = 0;
-        if (downloadToolHub(L"claude-desktop", L"arch=x64&format=msix", package, 650 * MiB, report)) {
+        if (downloadToolHub(L"claude-desktop", L"arch=x64&format=msix", package, 650 * MiB, stop, report)) {
             verifyMsixIdentity(tool, package);
             report(InstallStage::Deploying);
             deploymentError = installStorePackage(package);
@@ -402,11 +407,13 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
             report(InstallStage::Downloading);
         }
         try {
-            downloadFile(L"https://claude.ai/api/desktop/win32/x64/setup/latest/redirect", installer, 400 * MiB);
+            downloadFile(L"https://claude.ai/api/desktop/win32/x64/setup/latest/redirect", installer, 400 * MiB, stop);
         } catch (const DownloadError&) {
-            if (directEndpointReachable(claudeStorePage) &&
-                (openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage))) {
-                return {true, {}, L"已打开 Claude Desktop 的 Microsoft Store 入口。"};
+            if (directEndpointReachable(claudeStorePage, stop)) {
+                report(InstallStage::OpeningStore);
+                if (openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage)) {
+                    return {true, {}, L"已打开 Claude Desktop 的 Microsoft Store 入口。"};
+                }
             }
             if (deploymentError) throw UserError(L"Windows 无法安装 Claude Desktop MSIX（错误 " +
                                                    std::to_wstring(deploymentError) + L"）。");
@@ -417,8 +424,8 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
         break;
     }
     case Tool::DeepSeek:
-        if (!downloadToolHub(L"deepseek-harness", L"arch=x64&format=exe", installer, 900 * MiB, report)) {
-            downloadFile(L"https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe", installer, 900 * MiB);
+        if (!downloadToolHub(L"deepseek-harness", L"arch=x64&format=exe", installer, 900 * MiB, stop, report)) {
+            downloadFile(L"https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe", installer, 900 * MiB, stop);
         }
         report(InstallStage::Checking);
         if (!signedBy(installer, L"Hangzhou DeepSeek Artificial Intelligence Co., Ltd.")) {
@@ -427,9 +434,9 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
         parameters = L"/D=" + destination.wstring();
         break;
     case Tool::CodeBuddy: {
-        const auto mirror = downloadToolHub(L"codebuddy-ide", L"arch=x64&format=exe", installer, 480 * MiB, report);
+        const auto mirror = downloadToolHub(L"codebuddy-ide", L"arch=x64&format=exe", installer, 480 * MiB, stop, report);
         if (!mirror) {
-            downloadFile(codeBuddyUrl, installer, 480 * MiB);
+            downloadFile(codeBuddyUrl, installer, 480 * MiB, stop);
             report(InstallStage::Checking);
             verifySha256(installer, codeBuddyHash);
         } else if (mirror->sha256 != codeBuddyHash && !signedBy(installer, L"Tencent Technology (Shenzhen) Company Limited")) {

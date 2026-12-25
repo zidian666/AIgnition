@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <sstream>
 #include <vector>
 
@@ -11,6 +12,8 @@ namespace {
 
 using Json = nlohmann::json;
 constexpr auto configLimit = 4 * 1024 * 1024;
+constexpr wchar_t providerName[] = L"AI 接入助手";
+enum class GatewayAction { Inspect, Apply, Remove };
 
 Json parseObject(std::string_view contents) {
     auto data = Json::parse(contents, nullptr, false);
@@ -20,6 +23,11 @@ Json parseObject(std::string_view contents) {
 
 Json readJson(const fs::path& path) {
     return parseObject(readFile(path, configLimit));
+}
+
+void updateConfiguration(const fs::path& path, const std::string& before, const std::string& after) {
+    if (readFile(path, configLimit) != before) throw UserError(L"配置文件已被其他程序修改，请重新检测。");
+    writeFileAtomic(path, after);
 }
 
 std::string_view trim(std::string_view value) {
@@ -137,56 +145,90 @@ Json codexModelCatalog(std::span<const std::string> selection) {
     return Json{{"models", std::move(models)}};
 }
 
-bool codexGateway(const fs::path& path, const GatewayConfig& config, bool finalize) {
+bool codexGateway(const fs::path& path, const GatewayConfig& config, GatewayAction action) {
     if (!fs::exists(path)) return false;
     const auto before = readFile(path, configLimit);
     std::istringstream input(before);
-    std::string provider, model, base, token, catalog, section, line;
+    std::string provider, model, base, token, catalog, name, section, line;
     const std::size_t bom = before.starts_with("\xef\xbb\xbf") ? 3 : 0;
     input.seekg(bom);
     std::size_t offset = bom, catalogAt = bom, catalogLength = 0;
+    using Range = std::pair<std::size_t, std::size_t>;
+    Range providerTable{}, providerField{}, modelField{};
     while (std::getline(input, line)) {
         const auto start = offset;
         offset += line.size() + 1;
         const auto clean = trim(line);
         if (clean.starts_with('[')) {
+            if (!provider.empty() && section == "model_providers." + provider) providerTable.second = start;
             const auto end = clean.find(']');
             section = end == clean.npos ? std::string(clean) : std::string(clean.substr(1, end - 1));
+            if (!provider.empty() && section == "model_providers." + provider) {
+                providerTable = {start, before.size()};
+            }
             continue;
         }
         const auto separator = clean.find('=');
         if (separator == clean.npos) continue;
         const auto field = trim(clean.substr(0, separator));
         const auto value = clean.substr(separator + 1);
-        if (section.empty() && field == "model_provider") provider = tomlString(value);
-        if (section.empty() && field == "model") model = tomlString(value);
+        if (section.empty() && field == "model_provider") {
+            provider = tomlString(value);
+            providerField = {start, std::min(offset, before.size())};
+        }
+        if (section.empty() && field == "model") {
+            model = tomlString(value);
+            modelField = {start, std::min(offset, before.size())};
+        }
         if (section.empty() && field == "model_catalog_json") {
             catalog = tomlString(value);
             catalogAt = start;
             catalogLength = std::min(offset, before.size()) - start;
         }
         if (!provider.empty() && section == "model_providers." + provider) {
+            if (field == "name") name = tomlString(value);
             if (field == "base_url") base = tomlString(value);
             if (field == "experimental_bearer_token") token = tomlString(value);
         }
     }
-    if (model != config.model || base != config.baseUrl) return false;
+    if (base != config.baseUrl || (action != GatewayAction::Remove && model != config.model)) return false;
+    const auto auth = path.parent_path() / L"auth.json";
+    std::string authText;
+    Json savedAuth;
+    if ((token.empty() || action == GatewayAction::Remove) && fs::exists(auth)) {
+        authText = readFile(auth, configLimit);
+        savedAuth = parseObject(authText);
+    }
     if (token.empty()) {
-        const auto auth = path.parent_path() / L"auth.json";
-        if (fs::exists(auth)) {
-            const auto saved = readJson(auth);
-            if (saved.contains("OPENAI_API_KEY") && saved.at("OPENAI_API_KEY").is_string()) {
-                token = saved.at("OPENAI_API_KEY").get<std::string>();
-            }
+        const auto key = savedAuth.find("OPENAI_API_KEY");
+        if (key != savedAuth.end() && key->is_string()) {
+            token = key->get<std::string>();
         }
     }
     if (token != config.key) return false;
-    if (config.chosenModels.empty()) return true;
     const auto ownCatalog = path.parent_path() / L"ai-access-model-catalog.json";
+    if (action == GatewayAction::Remove) {
+        if (name != utf8(providerName) && catalog != utf8(ownCatalog.wstring())) return false;
+        const bool ownCatalogActive = catalog == utf8(ownCatalog.wstring());
+        std::vector<Range> owned{providerField, providerTable};
+        if (model == config.model) owned.push_back(modelField);
+        if (ownCatalogActive) owned.emplace_back(catalogAt, catalogAt + catalogLength);
+        std::sort(owned.rbegin(), owned.rend());
+        auto after = before;
+        for (const auto& [first, last] : owned) after.erase(first, last - first);
+        updateConfiguration(path, before, after);
+        if (savedAuth.contains("OPENAI_API_KEY") && savedAuth.at("OPENAI_API_KEY") == config.key) {
+            savedAuth.erase("OPENAI_API_KEY");
+            updateConfiguration(auth, authText, savedAuth.dump(2) + "\n");
+        }
+        if (ownCatalogActive && after.find(utf8(ownCatalog.filename().wstring())) == after.npos) fs::remove(ownCatalog);
+        return true;
+    }
+    if (config.chosenModels.empty()) return true;
     const auto selection = codexModelCatalog(config.chosenModels);
     const bool existing = fs::exists(ownCatalog) && readJson(ownCatalog) == selection;
     if (catalog == utf8(ownCatalog.wstring()) && existing) return true;
-    if (!finalize || readFile(path, configLimit) != before) return false;
+    if (action != GatewayAction::Apply || readFile(path, configLimit) != before) return false;
     if (!existing) writeFileAtomic(ownCatalog, selection.dump(2) + "\n");
     if (catalog != utf8(ownCatalog.wstring())) {
         if (readFile(path, configLimit) != before) return false;
@@ -198,8 +240,8 @@ bool codexGateway(const fs::path& path, const GatewayConfig& config, bool finali
     return true;
 }
 
-bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, bool finalize) {
-    if (local.empty() || config.expired()) return false;
+bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, GatewayAction action) {
+    if (local.empty() || (action != GatewayAction::Remove && config.expired())) return false;
     const auto library = local / L"Claude-3p" / L"configLibrary";
     const auto meta = library / L"_meta.json";
     if (!fs::exists(meta)) return false;
@@ -209,11 +251,23 @@ bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, bo
     }
     const auto path = library / wide(active + ".json");
     if (!fs::exists(path)) return false;
-    auto profile = readJson(path);
+    const auto before = readFile(path, configLimit);
+    auto profile = parseObject(before);
     if (profile.value("inferenceProvider", std::string{}) != "gateway" ||
         profile.value("inferenceGatewayAuthScheme", std::string("bearer")) != config.auth ||
         profile.value("inferenceGatewayBaseUrl", std::string{}) != config.baseUrl ||
         profile.value("inferenceGatewayApiKey", std::string{}) != config.key) return false;
+    if (action == GatewayAction::Remove) {
+        for (const auto field : {"inferenceProvider", "inferenceGatewayAuthScheme", "inferenceGatewayBaseUrl",
+                                 "inferenceGatewayApiKey", "inferenceModels", "disableDeploymentModeChooser"}) {
+            profile.erase(field);
+        }
+        if (readJson(meta).value("appliedId", std::string{}) != active) {
+            throw UserError(L"Claude Desktop 已切换配置，请重新检测。");
+        }
+        updateConfiguration(path, before, profile.dump(2) + "\n");
+        return true;
+    }
     const auto models = profile.find("inferenceModels");
     if (models == profile.end() || !models->is_array()) return false;
     const auto find = [&](std::string_view id) {
@@ -235,7 +289,8 @@ bool claudeDesktopGateway(const fs::path& local, const GatewayConfig& config, bo
     }
     updated["disableDeploymentModeChooser"] = true;
     if (updated == profile) return true;
-    if (!finalize || readJson(meta).value("appliedId", std::string{}) != active || readJson(path) != profile) return false;
+    if (action != GatewayAction::Apply || readJson(meta).value("appliedId", std::string{}) != active ||
+        readJson(path) != profile) return false;
     writeFileAtomic(path, updated.dump(2) + "\n");
     return true;
 }
@@ -255,16 +310,37 @@ fs::path claudeCodeSettings() {
     return homeWithOverride(L"CLAUDE_CONFIG_DIR", L".claude") / L"settings.json";
 }
 
-bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const GatewayConfig& config, bool finalize) {
-    if (!settings.is_absolute() || !global.is_absolute() || config.expired() || !fs::exists(settings)) return false;
-    const auto loaded = readJson(settings);
+bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const GatewayConfig& config, GatewayAction action) {
+    if (!settings.is_absolute() || !global.is_absolute() || !fs::exists(settings) ||
+        (action != GatewayAction::Remove && config.expired())) return false;
+    const auto settingsText = readFile(settings, configLimit);
+    const auto loaded = parseObject(settingsText);
     const auto env = loaded.find("env");
     if (env == loaded.end() || !env->is_object() ||
         env->value("ANTHROPIC_BASE_URL", std::string{}) != config.baseUrl ||
-        env->value("ANTHROPIC_AUTH_TOKEN", std::string{}) != config.key ||
-        env->value("ANTHROPIC_MODEL", std::string{}) != config.model) return false;
+        env->value("ANTHROPIC_AUTH_TOKEN", std::string{}) != config.key) return false;
 
     auto updated = loaded;
+    if (action == GatewayAction::Remove) {
+        auto& gatewayEnv = updated.at("env");
+        gatewayEnv.erase("ANTHROPIC_BASE_URL");
+        gatewayEnv.erase("ANTHROPIC_AUTH_TOKEN");
+        if (gatewayEnv.value("ANTHROPIC_MODEL", std::string{}) == config.model) gatewayEnv.erase("ANTHROPIC_MODEL");
+        if (gatewayEnv.empty()) updated.erase("env");
+        auto picker = updated.find("modelPicker");
+        if (picker != updated.end() && picker->is_object()) {
+            auto options = picker->find("options");
+            if (options != picker->end() && options->is_array()) {
+                const auto source = utf8(providerName);
+                options->erase(std::remove_if(options->begin(), options->end(), [&](const Json& option) {
+                    return option.is_object() && option.contains("description") && option.at("description") == source;
+                }), options->end());
+            }
+        }
+        updateConfiguration(settings, settingsText, updated.dump(2) + "\n");
+        return true;
+    }
+    if (env->value("ANTHROPIC_MODEL", std::string{}) != config.model) return false;
     if (!config.chosenModels.empty()) {
         auto& picker = updated["modelPicker"];
         if (picker.is_null()) picker = Json::object();
@@ -272,7 +348,7 @@ bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const G
         auto& options = picker["options"];
         if (options.is_null()) options = Json::array();
         if (!options.is_array()) throw UserError(L"Claude Code 的模型菜单设置格式有误。");
-        const auto source = utf8(L"AI 接入助手");
+        const auto source = utf8(providerName);
         for (auto option = options.begin(); option != options.end();) {
             if (option->is_object() && option->contains("description") && (*option)["description"] == source) {
                 option = options.erase(option);
@@ -291,7 +367,7 @@ bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const G
     auto data = before && !trim(*before).empty() ? parseObject(*before) : Json::object();
     const bool onboarded = data.contains("hasCompletedOnboarding") && data.at("hasCompletedOnboarding") == true;
     if (onboarded && updated == loaded) return true;
-    if (!finalize || readJson(settings) != loaded ||
+    if (action != GatewayAction::Apply || readJson(settings) != loaded ||
         (before ? !fs::exists(global) || readFile(global, configLimit) != *before : fs::exists(global))) return false;
     if (!onboarded) {
         data["hasCompletedOnboarding"] = true;
@@ -301,15 +377,16 @@ bool claudeCodeGateway(const fs::path& settings, const fs::path& global, const G
     return true;
 }
 
-bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool finalize) {
-    const auto patch = home / L"profiles" / L"desktop" / L"cordis.patch.yml";
+std::string yamlScalar(std::string_view value) {
+    value = trim(value);
+    if (value.starts_with('"') || value.starts_with('\'')) return tomlString(value);
+    if (const auto comment = value.find(" #"); comment != value.npos) value = trim(value.substr(0, comment));
+    return std::string(value);
+}
+
+bool deepSeekGateway(const fs::path& home, const fs::path& patch, const GatewayConfig& config, GatewayAction action,
+                     std::vector<std::string>* removedCredentials = nullptr) {
     if (!fs::exists(patch)) return false;
-    const auto scalar = [](std::string_view value) {
-        value = trim(value);
-        if (value.starts_with('"') || value.starts_with('\'')) return tomlString(value);
-        if (const auto comment = value.find(" #"); comment != value.npos) value = trim(value.substr(0, comment));
-        return std::string(value);
-    };
     const auto credentialMatches = [&](std::string_view reference) {
         if (!reference.starts_with("CC_SWITCH_DSH_")) return false;
         const auto file = home / L".credentials.yaml";
@@ -318,8 +395,8 @@ bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool fin
         std::string line;
         while (std::getline(input, line)) {
             const auto split = line.find(':');
-            if (split != line.npos && scalar(std::string_view(line).substr(0, split)) == reference &&
-                scalar(std::string_view(line).substr(split + 1)) == config.key) return true;
+            if (split != line.npos && yamlScalar(std::string_view(line).substr(0, split)) == reference &&
+                yamlScalar(std::string_view(line).substr(split + 1)) == config.key) return true;
         }
         return false;
     };
@@ -333,21 +410,56 @@ bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool fin
     const auto indentation = [&](std::size_t row) { return lines[row].find_first_not_of(' '); };
     for (std::size_t index = 0; index < lines.size(); ++index) {
         const auto base = trim(lines[index]);
-        if (!base.starts_with("baseURL:") || scalar(base.substr(8)) != config.baseUrl) continue;
+        if (!base.starts_with("baseURL:") || yamlScalar(base.substr(8)) != config.baseUrl) continue;
         const auto indent = indentation(index);
         auto start = index;
         while (start && (ignored(start - 1) || indentation(start - 1) >= indent)) --start;
         auto end = index + 1;
         while (end < lines.size() && (ignored(end) || indentation(end) >= indent)) ++end;
         bool key = false, owned = false;
+        std::string credential;
         std::size_t modelsAt = end;
         for (auto row = start; row < end; ++row) {
             if (indentation(row) != indent) continue;
             const auto field = trim(lines[row]);
             if (field == "models:") modelsAt = row;
-            if (field.starts_with("displayName:") && scalar(field.substr(12)) == utf8(L"AI 接入助手")) owned = true;
-            if (field.starts_with("apiKey:") && scalar(field.substr(7)) == config.key) key = true;
-            if (field.starts_with("apiKeyEnv:") && credentialMatches(scalar(field.substr(10)))) key = true;
+            if (field.starts_with("displayName:") && yamlScalar(field.substr(12)) == utf8(providerName)) owned = true;
+            if (field.starts_with("apiKey:") && yamlScalar(field.substr(7)) == config.key) key = true;
+            if (field.starts_with("apiKeyEnv:")) {
+                const auto reference = yamlScalar(field.substr(10));
+                if (credentialMatches(reference)) {
+                    key = true;
+                    credential = reference;
+                }
+            }
+        }
+        if (action == GatewayAction::Remove) {
+            if (!key || !owned || !start) continue;
+            const auto header = start - 1;
+            const auto headerText = trim(lines[header]);
+            if (!headerText.ends_with(':') || headerText.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-:") !=
+                headerText.npos) continue;
+            auto parent = header;
+            while (parent && (ignored(parent - 1) || indentation(parent - 1) >= indentation(header))) --parent;
+            if (!parent || trim(lines[parent - 1]) != "providers:") continue;
+            const auto firstProvider = std::all_of(lines.begin() + parent, lines.begin() + header, [](const auto& line) {
+                return trim(line).empty() || trim(line).starts_with('#');
+            });
+            const auto lastProvider = end == lines.size() || indentation(end) < indentation(header);
+            while (end > start && ignored(end - 1)) --end;
+            std::string after;
+            for (std::size_t row = 0; row < lines.size(); ++row) {
+                if (row == parent - 1 && firstProvider && lastProvider) {
+                    after += lines[row].substr(0, indentation(row)) + "providers: {}";
+                    if (lines[row].ends_with('\r')) after += '\r';
+                    after += '\n';
+                } else if (row < header || row >= end) {
+                    after += lines[row] + '\n';
+                }
+            }
+            updateConfiguration(patch, before, after);
+            if (removedCredentials && !credential.empty()) removedCredentials->push_back(credential);
+            return true;
         }
         if (!key || modelsAt == end) continue;
         auto first = modelsAt + 1;
@@ -360,7 +472,7 @@ bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool fin
             if (ignored(last)) continue;
             const auto field = trim(lines[last]);
             if (indentation(last) == listIndent && field.starts_with("- id:")) {
-                models.emplace_back(scalar(field.substr(5)), last);
+                models.emplace_back(yamlScalar(field.substr(5)), last);
             } else if (indentation(last) <= listIndent) {
                 break;
             }
@@ -372,7 +484,7 @@ bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool fin
         if (find(config.model) == models.end()) continue;
         if (config.chosenModels.empty() || std::equal(config.chosenModels.begin(), config.chosenModels.end(),
                 models.begin(), models.end(), [](const auto& model, const auto& entry) { return model == entry.first; })) return true;
-        if (!finalize || !owned || readFile(patch, configLimit) != before) continue;
+        if (action != GatewayAction::Apply || !owned || readFile(patch, configLimit) != before) continue;
 
         const bool crlf = before.find("\r\n") != before.npos;
         const std::string spaces(listIndent, ' '), carriage = crlf ? "\r" : "";
@@ -395,6 +507,52 @@ bool deepSeekGateway(const fs::path& home, const GatewayConfig& config, bool fin
     return false;
 }
 
+fs::path deepSeekPatch(const fs::path& home, const wchar_t* profile = L"desktop") {
+    return home / L"profiles" / profile / L"cordis.patch.yml";
+}
+
+void removeDeepSeekGateway(const fs::path& home, const GatewayConfig& config) {
+    std::vector<std::string> references;
+    for (const auto profile : {L"desktop", L"web", L"headless", L"acp"}) {
+        const auto patch = deepSeekPatch(home, profile);
+        while (deepSeekGateway(home, patch, config, GatewayAction::Remove, &references)) {}
+    }
+    if (references.empty()) return;
+    for (const auto& profile : fs::directory_iterator(home / L"profiles")) {
+        const auto patch = profile.path() / L"cordis.patch.yml";
+        if (!fs::exists(patch)) continue;
+        const auto contents = readFile(patch, configLimit);
+        std::erase_if(references, [&](const auto& key) { return contents.find(key) != contents.npos; });
+    }
+    const auto file = home / L".credentials.yaml";
+    if (references.empty() || !fs::exists(file)) return;
+    const auto before = readFile(file, configLimit);
+    std::istringstream input(before);
+    std::string after, line;
+    std::size_t refsAt = std::string::npos;
+    bool inRefs = false, refsHasEntries = false, removed = false;
+    while (std::getline(input, line)) {
+        const auto clean = trim(line);
+        if (clean == "refs:" && line.front() == 'r') {
+            refsAt = after.size() + clean.size();
+            inRefs = true;
+        } else if (!clean.empty() && !clean.starts_with('#') && line.front() != ' ') {
+            inRefs = false;
+        }
+        const auto split = line.find(':');
+        if (split != line.npos && yamlScalar(std::string_view(line).substr(split + 1)) == config.key &&
+            std::find(references.begin(), references.end(), yamlScalar(std::string_view(line).substr(0, split))) !=
+                references.end()) {
+            removed = true;
+        } else {
+            if (inRefs && !clean.empty() && !clean.starts_with('#') && line.front() == ' ') refsHasEntries = true;
+            after += line + '\n';
+        }
+    }
+    if (removed && refsAt != std::string::npos && !refsHasEntries) after.insert(refsAt, " {}");
+    if (removed) updateConfiguration(file, before, after);
+}
+
 } // namespace
 
 std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfterImport) {
@@ -404,7 +562,7 @@ std::wstring importLink(Tool tool, const GatewayConfig& config, bool enableAfter
     }
     const auto app = tool == Tool::ClaudeCode ? "claude" : toolInfo(tool).id;
     const auto link = "ccswitch://v1/import?resource=provider&app=" + std::string(app) +
-        "&name=" + urlencode(utf8(L"AI 接入助手")) + "&endpoint=" + urlencode(config.baseUrl) +
+        "&name=" + urlencode(utf8(providerName)) + "&endpoint=" + urlencode(config.baseUrl) +
         "&apiKey=" + urlencode(config.key) + "&model=" + urlencode(config.model) +
         "&apiFormat=" + urlencode(config.protocol) + (enableAfterImport ? "&enabled=true" : "&enabled=false");
     if (link.size() > 16000) throw UserError(L"所获配置太长，无法交给 CC Switch。");
@@ -427,10 +585,16 @@ bool codexImportNeedsLoginProtection() {
 bool configurationMatches(Tool tool, const GatewayConfig& config) {
     try {
         switch (tool) {
-        case Tool::Codex: return codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config, false);
-        case Tool::Claude: return claudeDesktopGateway(localAppData(), config, false);
-        case Tool::ClaudeCode: return claudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config, false);
-        case Tool::DeepSeek: return deepSeekGateway(homeWithOverride(L"DSH_HOME", L".dsh"), config, false);
+        case Tool::Codex:
+            return codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config, GatewayAction::Inspect);
+        case Tool::Claude:
+            return claudeDesktopGateway(localAppData(), config, GatewayAction::Inspect);
+        case Tool::ClaudeCode:
+            return claudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config, GatewayAction::Inspect);
+        case Tool::DeepSeek: {
+            const auto home = homeWithOverride(L"DSH_HOME", L".dsh");
+            return deepSeekGateway(home, deepSeekPatch(home), config, GatewayAction::Inspect);
+        }
         case Tool::CodeBuddy: {
             const auto path = codeBuddyModels();
             if (!fs::exists(path)) return false;
@@ -454,21 +618,55 @@ bool configurationMatches(Tool tool, const GatewayConfig& config) {
 }
 
 bool finalizeClaudeDesktopGateway(const fs::path& local, const GatewayConfig& config) {
-    return claudeDesktopGateway(local, config, true);
+    return claudeDesktopGateway(local, config, GatewayAction::Apply);
 }
 
 bool finalizeClaudeCodeGateway(const fs::path& settings, const fs::path& global, const GatewayConfig& config) {
-    return claudeCodeGateway(settings, global, config, true);
+    return claudeCodeGateway(settings, global, config, GatewayAction::Apply);
 }
 
 bool finalizeGatewayConfiguration(Tool tool, const GatewayConfig& config) {
     switch (tool) {
-    case Tool::Codex: return codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config, true);
+    case Tool::Codex:
+        return codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", config, GatewayAction::Apply);
     case Tool::Claude: return finalizeClaudeDesktopGateway(localAppData(), config);
     case Tool::ClaudeCode: return finalizeClaudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), config);
-    case Tool::DeepSeek: return deepSeekGateway(homeWithOverride(L"DSH_HOME", L".dsh"), config, true);
+    case Tool::DeepSeek: {
+        const auto home = homeWithOverride(L"DSH_HOME", L".dsh");
+        return deepSeekGateway(home, deepSeekPatch(home), config, GatewayAction::Apply);
+    }
     default: return false;
     }
+}
+
+void removeUninstalledConfiguration(Tool tool, const fs::path& storage) {
+    if (tool == Tool::Switch) return;
+    std::exception_ptr liveConfigError;
+    try {
+        if (tool == Tool::CodeBuddy) {
+            if (hasCodeBuddyBackup(storage)) restoreCodeBuddy(codeBuddyModels(), storage);
+        } else if (const auto config = loadConfiguration(tool, storage)) {
+            switch (tool) {
+            case Tool::Codex:
+                codexGateway(homeWithOverride(L"CODEX_HOME", L".codex") / L"config.toml", *config, GatewayAction::Remove);
+                break;
+            case Tool::Claude:
+                claudeDesktopGateway(localAppData(), *config, GatewayAction::Remove);
+                break;
+            case Tool::ClaudeCode:
+                claudeCodeGateway(claudeCodeSettings(), claudeCodeGlobalConfig(), *config, GatewayAction::Remove);
+                break;
+            case Tool::DeepSeek:
+                removeDeepSeekGateway(homeWithOverride(L"DSH_HOME", L".dsh"), *config);
+                break;
+            default: break;
+            }
+        }
+    } catch (...) {
+        liveConfigError = std::current_exception();
+    }
+    removeSavedConfiguration(tool, storage);
+    if (liveConfigError) std::rethrow_exception(liveConfigError);
 }
 
 void prepareClaudeDeployment(const fs::path& local) {
@@ -565,11 +763,13 @@ void applyCodeBuddy(const GatewayConfig& config, const fs::path& models, const f
 
 void restoreCodeBuddy(const fs::path& models, const fs::path& storage) {
     if (!hasCodeBuddyBackup(storage)) throw UserError(L"没有可恢复的 CodeBuddy 配置。");
-    auto data = readJson(models);
-    restoreRecord(data, loadBackup(storage));
-    writeFileAtomic(models, data.dump(2) + "\n");
-    std::error_code ignored;
-    fs::remove(backupPath(storage), ignored);
+    if (fs::exists(models)) {
+        const auto before = readFile(models, configLimit);
+        auto data = parseObject(before);
+        restoreRecord(data, loadBackup(storage));
+        updateConfiguration(models, before, data.dump(2) + "\n");
+    }
+    fs::remove(backupPath(storage));
 }
 
 } // namespace ai

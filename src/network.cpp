@@ -9,6 +9,7 @@
 #include <cwchar>
 #include <fstream>
 #include <optional>
+#include <utility>
 
 namespace ai {
 namespace {
@@ -60,13 +61,77 @@ std::optional<Url> parseUrl(std::wstring_view address, bool allowQuery) {
     return result;
 }
 
-void checkHttp(BOOL succeeded) {
-    if (succeeded) return;
-    const auto code = GetLastError();
+[[noreturn]] void throwHttpError(DWORD code) {
     if (code == ERROR_WINHTTP_TIMEOUT) throw NetworkError(L"网络请求超时。");
     if (code == ERROR_WINHTTP_SECURE_FAILURE) throw NetworkError(L"HTTPS 证书验证失败。");
     throw NetworkError(L"网络请求失败（Windows 错误 " + std::to_wstring(code) + L"）。");
 }
+
+void checkHttp(BOOL succeeded) {
+    if (!succeeded) throwHttpError(GetLastError());
+}
+
+struct Event {
+    HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Event() { checkHttp(handle != nullptr); }
+    ~Event() { CloseHandle(handle); }
+    Event(const Event&) = delete;
+    Event& operator=(const Event&) = delete;
+};
+
+class AsyncDownload {
+public:
+    explicit AsyncDownload(Internet& owner) {
+        constexpr auto notifications = WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
+            WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
+            WINHTTP_CALLBACK_FLAG_REQUEST_ERROR | WINHTTP_CALLBACK_FLAG_HANDLES;
+        checkHttp(WinHttpSetStatusCallback(owner, callback, notifications, 0) != WINHTTP_INVALID_STATUS_CALLBACK);
+        auto context = reinterpret_cast<DWORD_PTR>(this);
+        checkHttp(WinHttpSetOption(owner, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)));
+        request_ = std::exchange(owner.handle, nullptr);
+    }
+    ~AsyncDownload() {
+        // WinHTTP may still reference this context and the read buffer until the final callback.
+        if (WinHttpCloseHandle(request_)) WaitForSingleObject(closed_.handle, INFINITE);
+    }
+    DWORD wait(BOOL started, std::stop_token stop) {
+        if (stop.stop_requested()) throw DownloadCancelled();
+        checkHttp(started);
+        const std::stop_callback onCancel(stop, [event = cancelled_.handle] { SetEvent(event); });
+        const HANDLE events[]{cancelled_.handle, completed_.handle};
+        const auto result = WaitForMultipleObjects(static_cast<DWORD>(std::size(events)), events, FALSE, INFINITE);
+        if (result == WAIT_OBJECT_0 || stop.stop_requested()) throw DownloadCancelled();
+        checkHttp(result == WAIT_OBJECT_0 + 1);
+        if (error_) throwHttpError(error_);
+        return count_;
+    }
+
+private:
+    static void CALLBACK callback(HINTERNET, DWORD_PTR context, DWORD status, void* info, DWORD size) {
+        if (!context) return;
+        auto& self = *reinterpret_cast<AsyncDownload*>(context);
+        switch (status) {
+        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+            SetEvent(self.closed_.handle);
+            break;
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            self.error_ = static_cast<const WINHTTP_ASYNC_RESULT*>(info)->dwError;
+            SetEvent(self.completed_.handle);
+            break;
+        case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+            self.count_ = size;
+            SetEvent(self.completed_.handle);
+            break;
+        }
+    }
+
+    Event completed_, cancelled_, closed_;
+    HINTERNET request_ = nullptr;
+    DWORD error_ = 0;
+    DWORD count_ = 0;
+};
 
 std::wstring packageHeader(HINTERNET request, const wchar_t* name) {
     wchar_t value[129]{};
@@ -77,30 +142,42 @@ std::wstring packageHeader(HINTERNET request, const wchar_t* name) {
 
 DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring_view headers,
                std::string_view body, bool download, std::uint64_t limit, const auto& receive, bool direct = false,
-               PackageHeaders* info = nullptr) {
+               PackageHeaders* info = nullptr, std::stop_token stop = {}) {
+    if (stop.stop_requested()) throw DownloadCancelled();
     const auto url = parseUrl(address, download);
     if (!url) throw UserError(L"服务地址必须是有效的 HTTPS 地址。");
     const DWORD access = download || direct ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
     const Internet session(WinHttpOpen(L"AI-Access-Assistant/0.1", access,
-                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                                       stop.stop_possible() ? WINHTTP_FLAG_ASYNC : 0));
     checkHttp(session.handle != nullptr);
     checkHttp(WinHttpSetTimeouts(session, 8000, 10000, 15000, 15000));
     const Internet connection(WinHttpConnect(session, url->host.c_str(), url->port, 0));
     checkHttp(connection.handle != nullptr);
     const std::wstring verb(method);
-    const Internet request(WinHttpOpenRequest(connection, verb.c_str(), url->path.c_str(),
-                                               nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-    checkHttp(request.handle != nullptr);
+    Internet handle(WinHttpOpenRequest(connection, verb.c_str(), url->path.c_str(),
+                                      nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    const auto request = handle.handle;
+    checkHttp(request != nullptr);
     DWORD redirects = download ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
                                : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     checkHttp(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
     DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     checkHttp(WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)));
-    checkHttp(WinHttpSendRequest(request, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.data(),
-                                static_cast<DWORD>(headers.size()),
-                                body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
-                                static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0));
-    checkHttp(WinHttpReceiveResponse(request, nullptr));
+    std::array<char, 64 * 1024> buffer{};
+    std::optional<AsyncDownload> async;
+    if (stop.stop_possible()) async.emplace(handle);
+    const auto wait = [&](BOOL started) {
+        if (async) return async->wait(started, stop);
+        checkHttp(started);
+        return DWORD{0};
+    };
+    wait(WinHttpSendRequest(request, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.data(),
+                            static_cast<DWORD>(headers.size()),
+                            body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
+                            static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()),
+                            async ? reinterpret_cast<DWORD_PTR>(&*async) : 0));
+    wait(WinHttpReceiveResponse(request, nullptr));
     DWORD status = 0, length = sizeof(status);
     checkHttp(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX));
@@ -112,11 +189,12 @@ DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring
     }
 
     const auto deadline = Clock::now() + (download ? std::chrono::minutes(15) : std::chrono::seconds(25));
-    std::array<char, 64 * 1024> buffer{};
     std::uint64_t total = 0;
     for (;;) {
         DWORD count = 0;
-        checkHttp(WinHttpReadData(request, buffer.data(), static_cast<DWORD>(buffer.size()), &count));
+        const auto result = wait(WinHttpReadData(request, buffer.data(), static_cast<DWORD>(buffer.size()),
+                                                async ? nullptr : &count));
+        if (async) count = result;
         if (!count) break;
         total += count;
         if (total > limit) throw UserError(L"响应大小超出限制。");
@@ -126,7 +204,8 @@ DWORD transfer(std::wstring_view method, std::wstring_view address, std::wstring
     return status;
 }
 
-std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std::uint64_t limit, DownloadInfo& package) {
+std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std::uint64_t limit, DownloadInfo& package,
+                              std::stop_token stop) {
     constexpr std::uint64_t block = 16 * 1024 * 1024;
     const auto deadline = Clock::now() + std::chrono::minutes(20);
     std::uint64_t total = 0, size = 0;
@@ -144,7 +223,7 @@ std::uint64_t transferPackage(std::wstring_view url, std::ofstream& output, std:
                     total += chunk.size();
                     if (Clock::now() > deadline) throw DownloadError(L"普通网络不能下载。接收响应超时。");
                     return true;
-                }, false, &headers);
+                }, false, &headers, stop);
                 break;
             } catch (const NetworkError&) {
                 if (attempt == 1 || Clock::now() >= deadline) throw;
@@ -188,21 +267,23 @@ Response httpsRequest(std::wstring_view method, std::wstring_view url, std::wstr
     return result;
 }
 
-void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit, DownloadInfo* info) {
+void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t limit, std::stop_token stop,
+                  DownloadInfo* info) {
+    if (stop.stop_requested()) throw DownloadCancelled();
     std::ofstream output(file, std::ios::binary | std::ios::trunc);
     if (!output) throw UserError(L"无法创建安装包下载文件。");
     DWORD status = 0;
     std::optional<std::uint64_t> packageSize;
     try {
         if (info) {
-            packageSize = transferPackage(url, output, limit, *info);
+            packageSize = transferPackage(url, output, limit, *info, stop);
             status = 200;
         } else {
             status = transfer(L"GET", url, {}, {}, true, limit, [&](std::string_view chunk) {
                 output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
                 if (!output) throw UserError(L"写入安装包失败，请检查磁盘空间。");
                 return true;
-            });
+            }, false, nullptr, stop);
         }
     } catch (const NetworkError& error) {
         throw DownloadError(L"普通网络不能下载。 " + error.message());
@@ -213,11 +294,13 @@ void downloadFile(std::wstring_view url, const fs::path& file, std::uint64_t lim
     if (packageSize && fs::file_size(file) != *packageSize) fs::resize_file(file, *packageSize);
 }
 
-bool directEndpointReachable(std::wstring_view url) {
+bool directEndpointReachable(std::wstring_view url, std::stop_token stop) {
     try {
         const auto status = transfer(L"GET", url, L"Range: bytes=0-4095\r\n", {}, true, 65536,
-                                     [](std::string_view) { return false; });
+                                     [](std::string_view) { return false; }, false, nullptr, stop);
         return status == 200 || status == 206;
+    } catch (const DownloadCancelled&) {
+        throw;
     } catch (const UserError&) {
         return false;
     }

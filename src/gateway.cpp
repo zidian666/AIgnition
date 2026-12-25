@@ -323,6 +323,10 @@ std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& direct
     return parseGatewayConfig(tool, json.dump());
 }
 
+void removeSavedConfiguration(Tool tool, const fs::path& directory) {
+    fs::remove(configPath(tool, directory));
+}
+
 std::wstring gatewayClipboardText(const GatewayConfig& config) {
     return L"API 地址: " + wide(config.apiAddress()) + L"\r\nAPI Key: " + wide(config.key);
 }

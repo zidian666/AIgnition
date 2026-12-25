@@ -113,6 +113,14 @@ void testDesktopConfigurationDetection(const fs::path& folder) {
             "Codex catalog dropped a checked model");
     writeFileAtomic(codex / L"config.toml", before + "replacement\"\n");
     require(!configurationMatches(Tool::Codex, codexConfig), "Old Codex credentials appeared configured");
+    const auto accounts = R"({"OPENAI_API_KEY":"other-key","tokens":{"account_id":"local-account"}})";
+    writeFileAtomic(codex / L"auth.json", accounts);
+    writeFileAtomic(codex / L"config.toml", before + mockKey + "\"\nname = 'AI 接入助手'\n"
+                    "[model_providers.another]\nbase_url = 'https://another.invalid/v1'\n"
+                    "[projects.'other-project']\ntrust_level = 'trusted'\n");
+    require(finalizeGatewayConfiguration(Tool::Codex, codexSelection), "Could not prepare Codex uninstall fixture");
+    const auto vault = folder / L"uninstall-vault";
+    saveConfiguration(Tool::Codex, codexSelection, vault);
 
     const auto deepSeekConfig = parseGatewayConfig(Tool::DeepSeek,
         payload("openai_chat", "https://example.invalid/v1", "desk-model"));
@@ -132,6 +140,29 @@ void testDesktopConfigurationDetection(const fs::path& folder) {
             "Applying the DeepSeek model list altered another provider");
     writeFileAtomic(dsh / L".credentials.yaml", std::string("refs:\n  CC_SWITCH_DSH_OTHER: '") + mockKey + "'\n");
     require(!configurationMatches(Tool::DeepSeek, deepSeekConfig), "Credential from another provider was accepted");
+    const auto credentials = dsh / L".credentials.yaml";
+    const auto credentialPrefix = std::string("refs:\n  CC_SWITCH_DSH_GATEWAY: '") + mockKey + "'\n";
+    writeFileAtomic(credentials, credentialPrefix + "  UNRELATED_KEY: 'other-key'\n");
+    const auto web = dsh / L"profiles" / L"web" / L"cordis.patch.yml";
+    writeFileAtomic(web, profiles.substr(0, profiles.find("      unrelated:")));
+    saveConfiguration(Tool::DeepSeek, deepSeekSelection, vault);
+
+    removeUninstalledConfiguration(Tool::Codex, vault);
+    const auto codexAfter = readFile(codex / L"config.toml", 8192);
+    require(codexAfter.find("model_providers.custom") == codexAfter.npos && codexAfter.find(mockKey) == codexAfter.npos &&
+            codexAfter.find("model_providers.another") != codexAfter.npos && codexAfter.find("other-project") != codexAfter.npos &&
+            readFile(codex / L"auth.json", 4096) == accounts &&
+            !fs::exists(codex / L"ai-access-model-catalog.json"), "Codex uninstall removed unrelated configuration or left its gateway");
+    require(!loadConfiguration(Tool::Codex, vault) && loadConfiguration(Tool::DeepSeek, vault).has_value(),
+            "Uninstall affected the wrong saved configuration");
+
+    removeUninstalledConfiguration(Tool::DeepSeek, vault);
+    removeUninstalledConfiguration(Tool::DeepSeek, vault);
+    const auto dshAfter = readFile(patch, 16384);
+    require(dshAfter.find("gateway:") == dshAfter.npos && dshAfter.find("unrelated:") != dshAfter.npos &&
+            readFile(web, 16384).find("providers: {}") != std::string::npos &&
+            readFile(credentials, 16384) == "refs:\n  UNRELATED_KEY: 'other-key'\n" &&
+            !loadConfiguration(Tool::DeepSeek, vault), "DeepSeek uninstall left its gateway or removed unrelated configuration");
 }
 
 void testCodeBuddyRestore(const fs::path& folder) {

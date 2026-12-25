@@ -4,7 +4,7 @@
 
 namespace ai {
 
-enum class InstallStage { Downloading, Checking, Unpacking, Running, Deploying };
+enum class InstallStage { Downloading, Cancelling, Checking, Unpacking, Installing, Running, Deploying, OpeningStore };
 
 struct InstallResult {
     bool external = false;
@@ -12,7 +12,7 @@ struct InstallResult {
     std::wstring guidance;
 };
 
-InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex,
+InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex, std::stop_token stop,
                                  const std::function<void(InstallStage)>& report);
 LaunchResult launchImport(const Installation& manager, Tool tool, const std::wstring& link);
 

@@ -35,6 +35,7 @@ bool isClaudeDesktopModel(std::string_view model);
 GatewayConfig acquireConfiguration(Tool tool, std::wstring_view activationCode);
 void saveConfiguration(Tool tool, const GatewayConfig& config, const fs::path& directory);
 std::optional<GatewayConfig> loadConfiguration(Tool tool, const fs::path& directory);
+void removeSavedConfiguration(Tool tool, const fs::path& directory);
 std::wstring gatewayClipboardText(const GatewayConfig& config);
 std::string protect(std::string_view secret);
 std::string unprotect(std::string_view encryptedHex);
