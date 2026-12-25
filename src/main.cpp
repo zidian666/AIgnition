@@ -1954,9 +1954,13 @@ void Application::command(Control control, unsigned notification) {
 } // namespace
 } // namespace ai
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) return 1;
+    if (const auto storeResult = ai::runStoreLauncher(commandLine ? commandLine : L"")) {
+        CoUninitialize();
+        return *storeResult;
+    }
     Gdiplus::GdiplusStartupInput graphicsOptions;
     ULONG_PTR graphics = 0;
     if (Gdiplus::GdiplusStartup(&graphics, &graphicsOptions, nullptr) != Gdiplus::Ok) {

@@ -30,6 +30,8 @@ constexpr wchar_t ccSwitchUrl[] =
 constexpr auto ccSwitchHash = "dbb039d205b5f53716e15f99ed3c5e78629b563ca9d33c78e7943cc629e930f0";
 constexpr wchar_t codexStorePage[] = L"https://apps.microsoft.com/detail/9PLM9XGG6VKS";
 constexpr wchar_t claudeStorePage[] = L"https://apps.microsoft.com/detail/9P6K58THS811?gl=CN&hl=zh-CN";
+constexpr wchar_t codexStoreCommand[] = L"--open-codex-store";
+constexpr wchar_t claudeStoreCommand[] = L"--open-claude-store";
 constexpr wchar_t claudeCodeReleases[] = L"https://downloads.claude.ai/claude-code-releases";
 constexpr wchar_t claudeCodeBucket[] =
     L"https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
@@ -339,14 +341,37 @@ void unpackSwitch(const fs::path& archive, const fs::path& destination, const st
     }
 }
 
+DWORD requestStore(Tool tool) {
+    const auto executable = modulePath();
+    if (executable.empty()) return ERROR_OPEN_FAILED;
+    auto command = L"\"" + executable.wstring() + L"\" " +
+        (tool == Tool::Codex ? codexStoreCommand : claudeStoreCommand);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup, &process)) return ERROR_OPEN_FAILED;
+    CloseHandle(process.hThread);
+
+    // Windows shell activation can stay pending if the Store window is closed during startup.
+    const auto wait = WaitForSingleObject(process.hProcess, 5000);
+    DWORD code = ERROR_OPEN_FAILED;
+    if (wait == WAIT_TIMEOUT) TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    if (wait == WAIT_TIMEOUT) throw UserError(L"打开 Microsoft Store 超时，请重试。");
+    return code;
+}
+
 InstallResult openCodexStore() {
-    if (!directEndpointReachable(codexStorePage)) {
+    const auto code = requestStore(Tool::Codex);
+    if (code == ERROR_NETWORK_UNREACHABLE) {
         throw DownloadError(L"普通网络不能下载。Microsoft Store 的 ChatGPT 页面无法直连。");
     }
-    if (!openShell(L"ms-windows-store://pdp/?productid=9PLM9XGG6VKS") && !openShell(codexStorePage)) {
+    if (code != ERROR_SUCCESS) {
         throw UserError(L"无法打开 ChatGPT 的 Microsoft Store 页面。");
     }
-    return {true, {}, L"请在 Microsoft Store 中完成安装。"};
+    return {true, {}, L"已请求打开 Microsoft Store，请在商店中完成安装。"};
 }
 
 std::wstring claudeDeploymentError(DWORD code) {
@@ -378,6 +403,19 @@ InstallResult installCodexOffline(HWND owner, const DownloadOptions& download, c
 }
 
 } // namespace
+
+std::optional<int> runStoreLauncher(std::wstring_view commandLine) {
+    if (commandLine == codexStoreCommand) {
+        if (!directEndpointReachable(codexStorePage)) return ERROR_NETWORK_UNREACHABLE;
+        return openShell(L"ms-windows-store://pdp/?productid=9PLM9XGG6VKS") || openShell(codexStorePage) ?
+            ERROR_SUCCESS : ERROR_OPEN_FAILED;
+    }
+    if (commandLine == claudeStoreCommand) {
+        return openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage) ?
+            ERROR_SUCCESS : ERROR_OPEN_FAILED;
+    }
+    return std::nullopt;
+}
 
 InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex,
                                  const DownloadOptions& download,
@@ -423,9 +461,9 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
         } catch (const DownloadError&) {
             if (directEndpointReachable(claudeStorePage, download.stop)) {
                 report(InstallStage::OpeningStore);
-                if (openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage)) {
+                if (requestStore(Tool::Claude) == ERROR_SUCCESS) {
                     const auto reason = deploymentError ? claudeDeploymentError(deploymentError) : L"ToolHub 安装包下载失败";
-                    return {true, {}, reason + L"，官方 EXE 下载失败。已打开 Microsoft Store。"};
+                    return {true, {}, reason + L"，官方 EXE 下载失败。已请求打开 Microsoft Store。"};
                 }
             }
             if (deploymentError) throw UserError(claudeDeploymentError(deploymentError) + L"，官方 EXE 下载失败。");

@@ -15,6 +15,7 @@ struct InstallResult {
 InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destination, bool offlineCodex,
                                  const DownloadOptions& download,
                                  const std::function<void(InstallStage)>& report);
+std::optional<int> runStoreLauncher(std::wstring_view commandLine);
 LaunchResult launchImport(const Installation& manager, Tool tool, const std::wstring& link);
 
 } // namespace ai
