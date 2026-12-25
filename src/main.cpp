@@ -1006,7 +1006,7 @@ void Application::redraw() {
     if (pathTooltip_) SendMessageW(pathTooltip_, TTM_ACTIVATE, !installed_ && !info.configurablePath, 0);
     show(InstallTool, !installed_);
     show(UninstallTool, static_cast<bool>(installed_));
-    set(InstallTool, storePending_[index] ? L"打开商店" : L"安装");
+    set(InstallTool, tool == Tool::Codex && storePending_[index] ? L"打开商店" : L"安装");
 
     set(ManagerStatus, versionLabel(manager_));
     set(ImportStatus, tool == Tool::CodeBuddy ? L"IDE 直配" :
@@ -1417,6 +1417,7 @@ void Application::finishJob() {
 }
 
 void Application::finishClaudeSetup() {
+    storePending_[static_cast<unsigned>(Tool::Claude)] = false;
     try {
         prepareClaudeDeployment(localAppData());
         writePreference(claudeSetupPending, L"");
@@ -1914,7 +1915,6 @@ void Application::command(Control control, unsigned notification) {
     case Refresh:
         refresh();
         if (selected() == Tool::Claude && installed_ && readPreference(claudeSetupPending) == L"1") {
-            storePending_[static_cast<unsigned>(Tool::Claude)] = false;
             finishClaudeSetup();
         } else {
             notice(L"已重新检测安装状态。");

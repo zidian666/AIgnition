@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cwchar>
 #include <fstream>
 #include <memory>
 
@@ -348,6 +349,12 @@ InstallResult openCodexStore() {
     return {true, {}, L"请在 Microsoft Store 中完成安装。"};
 }
 
+std::wstring claudeDeploymentError(DWORD code) {
+    wchar_t error[11]{};
+    std::swprintf(error, std::size(error), L"0x%08lX", static_cast<unsigned long>(code));
+    return L"Claude Desktop MSIX 部署失败（" + std::wstring(error) + L"）";
+}
+
 InstallResult installCodexOffline(HWND owner, const DownloadOptions& download, const std::function<void(InstallStage)>& report) {
     const TempDirectory work(appDataDirectory() / L"Downloads");
     const auto package = work.path / L"ChatGPT.msix";
@@ -404,7 +411,10 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
             verifyMsixIdentity(tool, package);
             report(InstallStage::Deploying);
             deploymentError = installStorePackage(package);
-            if (deploymentError == ERROR_CANCELLED) throw UserError(L"已取消安装。");
+            if (deploymentError == ERROR_CANCELLED ||
+                deploymentError == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
+                throw UserError(L"已取消安装。");
+            }
             if (deploymentError == ERROR_SUCCESS) return {false, detectInstallation(tool, {}), {}};
             report(InstallStage::Downloading);
         }
@@ -414,11 +424,11 @@ InstallResult installDesktopTool(HWND owner, Tool tool, const fs::path& destinat
             if (directEndpointReachable(claudeStorePage, download.stop)) {
                 report(InstallStage::OpeningStore);
                 if (openShell(L"ms-windows-store://pdp/?productid=9P6K58THS811") || openShell(claudeStorePage)) {
-                    return {true, {}, L"已打开 Claude Desktop 的 Microsoft Store 入口。"};
+                    const auto reason = deploymentError ? claudeDeploymentError(deploymentError) : L"ToolHub 安装包下载失败";
+                    return {true, {}, reason + L"，官方 EXE 下载失败。已打开 Microsoft Store。"};
                 }
             }
-            if (deploymentError) throw UserError(L"Windows 无法安装 Claude Desktop MSIX（错误 " +
-                                                   std::to_wstring(deploymentError) + L"）。");
+            if (deploymentError) throw UserError(claudeDeploymentError(deploymentError) + L"，官方 EXE 下载失败。");
             throw;
         }
         report(InstallStage::Checking);
