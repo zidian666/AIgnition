@@ -749,12 +749,18 @@ void Application::layout() {
     place(ApiAddress, field, 269, addressWidth, 32);
     place(CopyApiAddress, field + addressWidth, 270, 32, 30);
 
-    constexpr int launchY = 332;
-    place(LaunchLabel, left, launchY, 120, 40);
-    constexpr int detectWidth = 92;
-    place(ConfigurationStatus, field, launchY, fieldWidth - detectWidth - gap, 40);
-    place(Refresh, fieldEnd - detectWidth, launchY, detectWidth, 40);
-    place(Test, right, launchY, edge - launchWidth - gap - right, 40);
+    constexpr int launchY = 332, checkWidth = 92, statusWidth = 144;
+    const int earliestStatus = left + 62;
+    const int checksRight = std::clamp(earliestStatus + statusWidth + 2 * (checkWidth + gap),
+                                       fieldEnd, edge - widestLaunch - gap);
+    const int testLeft = checksRight - checkWidth;
+    const int refreshLeft = testLeft - gap - checkWidth;
+    const int statusRight = refreshLeft - gap;
+    const int statusLeft = std::clamp(statusRight - statusWidth, earliestStatus, field);
+    place(LaunchLabel, left, launchY, statusLeft - left - gap, 40);
+    place(ConfigurationStatus, statusLeft, launchY, statusRight - statusLeft, 40);
+    place(Refresh, refreshLeft, launchY, checkWidth, 40);
+    place(Test, testLeft, launchY, checkWidth, 40);
     place(Launch, edge - launchWidth, launchY, launchWidth, 40);
     place(Notice, left, 377, noticeWidth, 29);
     place(CancelDownload, left + noticeWidth, 377, cancelWidth, 29);
